@@ -62,7 +62,7 @@ enum AnnotationOverlayRenderer {
             case .note:
                 drawNote(annotation, color: color, context: context)
             case .ink:
-                break
+                drawInk(annotation, color: color, context: context)
             case .caret:
                 drawCaret(annotation, color: color, context: context)
             }
@@ -90,6 +90,14 @@ enum AnnotationOverlayRenderer {
                 CGPath(roundedRect: outline, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
             )
             context.strokePath()
+        } else if annotation.kind == .ink {
+            let outline = inkBounds(for: annotation).insetBy(dx: -2, dy: -2)
+            if !outline.isEmpty {
+                context.addPath(
+                    CGPath(roundedRect: outline, cornerWidth: 3, cornerHeight: 3, transform: nil)
+                )
+                context.drawPath(using: .fillStroke)
+            }
         } else {
             for quad in quadrilaterals(from: annotation) {
                 let quadPath = path(for: quad)
@@ -123,6 +131,14 @@ enum AnnotationOverlayRenderer {
                 CGPath(roundedRect: outline, cornerWidth: 3, cornerHeight: 3, transform: nil)
             )
             context.drawPath(using: .fillStroke)
+        } else if annotation.kind == .ink {
+            let outline = inkBounds(for: annotation).insetBy(dx: -2.5, dy: -2.5)
+            if !outline.isEmpty {
+                context.addPath(
+                    CGPath(roundedRect: outline, cornerWidth: 3, cornerHeight: 3, transform: nil)
+                )
+                context.drawPath(using: .fillStroke)
+            }
         } else {
             for quad in quadrilaterals(from: annotation) {
                 let quadPath = path(for: quad)
@@ -200,6 +216,7 @@ enum AnnotationOverlayRenderer {
 
     static func anchorBounds(for annotation: Annotation) -> CGRect {
         if annotation.kind == .note { return noteIconRect(for: annotation) }
+        if annotation.kind == .ink { return inkBounds(for: annotation) }
         let quadBounds = quadrilaterals(from: annotation).map { path(for: $0).boundingBox }
         return quadBounds.dropFirst().reduce(quadBounds.first ?? annotation.bounds) { $0.union($1) }
     }
@@ -213,6 +230,20 @@ enum AnnotationOverlayRenderer {
                 .union(annotation.bounds)
                 .insetBy(dx: -4, dy: -4)
                 .contains(point)
+        }
+        if annotation.kind == .ink {
+            let hitRadius = max(4, annotation.strokeWidth * 0.5 + 3)
+            if !annotation.inkStrokes.isEmpty {
+                for stroke in annotation.inkStrokes {
+                    if isPoint(point, nearPolyline: stroke, tolerance: hitRadius) {
+                        return true
+                    }
+                }
+                return false
+            }
+            let rect = annotation.bounds
+            guard rect.width > 0.5, rect.height > 0.5 else { return false }
+            return rect.insetBy(dx: -2, dy: -2).contains(point)
         }
         let points = annotation.quadPoints
         if points.count >= 4 {
@@ -338,6 +369,99 @@ enum AnnotationOverlayRenderer {
         context.setLineWidth(0.6007)
         context.addPath(leaf)
         context.strokePath()
+    }
+
+    private static func drawInk(
+        _ annotation: Annotation,
+        color: CGColor,
+        context: CGContext
+    ) {
+        guard !annotation.inkStrokes.isEmpty else { return }
+        let width = max(0.75, annotation.strokeWidth)
+        context.setStrokeColor(color)
+        context.setFillColor(color)
+        context.setLineWidth(width)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+
+        for stroke in annotation.inkStrokes {
+            guard let first = stroke.first else { continue }
+            if stroke.count == 1 {
+                let radius = width * 0.5
+                context.fillEllipse(in: CGRect(
+                    x: first.x - radius,
+                    y: first.y - radius,
+                    width: width,
+                    height: width
+                ))
+            } else {
+                context.move(to: first)
+                for point in stroke.dropFirst() {
+                    context.addLine(to: point)
+                }
+                context.strokePath()
+            }
+        }
+    }
+
+    private static func inkBounds(for annotation: Annotation) -> CGRect {
+        var minX = CGFloat.greatestFiniteMagnitude
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+        var foundPoint = false
+        for stroke in annotation.inkStrokes {
+            for point in stroke {
+                foundPoint = true
+                minX = min(minX, point.x)
+                minY = min(minY, point.y)
+                maxX = max(maxX, point.x)
+                maxY = max(maxY, point.y)
+            }
+        }
+        guard foundPoint else { return annotation.bounds }
+        let pad = max(0.75, annotation.strokeWidth * 0.5)
+        return CGRect(
+            x: minX - pad,
+            y: minY - pad,
+            width: max(0, maxX - minX) + pad * 2,
+            height: max(0, maxY - minY) + pad * 2
+        )
+    }
+
+    private static func isPoint(
+        _ point: CGPoint,
+        nearPolyline stroke: [CGPoint],
+        tolerance: CGFloat
+    ) -> Bool {
+        guard let first = stroke.first else { return false }
+        let tolSq = tolerance * tolerance
+        if stroke.count == 1 {
+            let dx = point.x - first.x
+            let dy = point.y - first.y
+            return dx * dx + dy * dy <= tolSq
+        }
+        for idx in 0..<(stroke.count - 1) {
+            let a = stroke[idx]
+            let b = stroke[idx + 1]
+            let abx = b.x - a.x
+            let aby = b.y - a.y
+            let lenSq = abx * abx + aby * aby
+            let t: CGFloat
+            if lenSq > 0 {
+                t = max(0, min(1, ((point.x - a.x) * abx + (point.y - a.y) * aby) / lenSq))
+            } else {
+                t = 0
+            }
+            let cx = a.x + t * abx
+            let cy = a.y + t * aby
+            let dx = point.x - cx
+            let dy = point.y - cy
+            if dx * dx + dy * dy <= tolSq {
+                return true
+            }
+        }
+        return false
     }
 
     private static func interpolate(

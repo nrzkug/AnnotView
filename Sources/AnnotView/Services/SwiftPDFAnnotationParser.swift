@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// Pure-Swift PDF annotation parser with 100% behavioral parity with `MuPDFAnnotationParser`.
+/// Pure-Swift PDF annotation parser.
 /// Reads `/Annots` directly in PDF user space without intermediate coordinate transforms.
 struct SwiftPDFAnnotationParser: AnnotationParsing {
     private let storeCache: PDFDocumentStoreCache
@@ -16,6 +16,8 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
         let subtype: String
         let bounds: CGRect
         let quadPoints: [CGPoint]
+        let inkStrokes: [[CGPoint]]
+        let strokeWidth: CGFloat
         let contents: String?
         let author: String?
         let creationDate: Date?
@@ -92,6 +94,8 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
                 pageIndex: page.pageIndex,
                 bounds: source.bounds,
                 quadPoints: source.quadPoints,
+                inkStrokes: source.inkStrokes,
+                strokeWidth: source.strokeWidth,
                 contents: source.contents?.nilIfEmpty ?? acrobatChangeParent?.contents?.nilIfEmpty,
                 author: source.author?.nilIfEmpty ?? acrobatChangeParent?.author?.nilIfEmpty,
                 createdDate: source.creationDate
@@ -133,6 +137,8 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
 
         let bounds = normalizedRect(from: store.resolve(dict["Rect"]))
         let quadPoints = extractQuadPoints(from: store.resolve(dict["QuadPoints"]), store: store)
+        let inkStrokes = extractInkStrokes(from: store.resolve(dict["InkList"]), store: store)
+        let strokeWidth = extractStrokeWidth(from: dict, store: store)
 
         let contents = store.resolve(dict["Contents"])?.textString
         let author = store.resolve(dict["T"])?.textString
@@ -163,6 +169,8 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
             subtype: subtype,
             bounds: bounds,
             quadPoints: quadPoints,
+            inkStrokes: inkStrokes,
+            strokeWidth: strokeWidth,
             contents: contents,
             author: author,
             creationDate: creationDate,
@@ -209,6 +217,50 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
             }
         }
         return points
+    }
+
+    private func extractInkStrokes(
+        from object: PDFObject?,
+        store: PDFDocumentStore
+    ) -> [[CGPoint]] {
+        guard let strokeArrays = object?.arrayValue, !strokeArrays.isEmpty else {
+            return []
+        }
+        var strokes: [[CGPoint]] = []
+        strokes.reserveCapacity(strokeArrays.count)
+        for strokeObj in strokeArrays {
+            guard let coords = store.resolve(strokeObj)?.arrayValue, coords.count >= 2 else {
+                continue
+            }
+            let numbers = coords.compactMap { store.resolve($0)?.realValue }
+            let pairCount = numbers.count / 2
+            guard pairCount > 0 else { continue }
+            var points: [CGPoint] = []
+            points.reserveCapacity(pairCount)
+            for idx in 0..<pairCount {
+                points.append(CGPoint(x: numbers[idx * 2], y: numbers[idx * 2 + 1]))
+            }
+            strokes.append(points)
+        }
+        return strokes
+    }
+
+    private func extractStrokeWidth(
+        from dict: [String: PDFObject],
+        store: PDFDocumentStore
+    ) -> CGFloat {
+        if let bsDict = store.resolve(dict["BS"])?.dictValue,
+           let width = store.resolve(bsDict["W"])?.realValue,
+           width > 0 {
+            return CGFloat(width)
+        }
+        if let borderArray = store.resolve(dict["Border"])?.arrayValue,
+           borderArray.count >= 3,
+           let width = store.resolve(borderArray[2])?.realValue,
+           width > 0 {
+            return CGFloat(width)
+        }
+        return 1.5
     }
 
     private func nameOrString(_ object: PDFObject?) -> String? {

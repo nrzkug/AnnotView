@@ -147,7 +147,7 @@ private struct MainReaderPaneView: View {
         if let document = documentManager.document {
             PDFKitPageView(
                 document: document,
-                topContentInset: chromeState.titleBarHeight + (chromeState.searchIsPresented ? 40 : 0),
+                topContentInset: chromeState.titleBarHeight,
                 annotationsByPage: documentManager.annotationsByPage,
                 focusedAnnotation: documentManager.focusedAnnotation,
                 annotationNavigationID: documentManager.annotationNavigationID,
@@ -198,24 +198,32 @@ private struct MainReaderPaneView: View {
             )
             .background(Color(nsColor: .underPageBackgroundColor))
             .overlay(alignment: .top) {
-                if !chromeState.searchIsPresented {
-                    LinearGradient(
-                        colors: [
-                            Color(nsColor: .underPageBackgroundColor),
-                            Color(nsColor: .underPageBackgroundColor).opacity(0),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 18)
-                    .allowsHitTesting(false)
-                }
+                LinearGradient(
+                    colors: [
+                        Color(nsColor: .underPageBackgroundColor),
+                        Color(nsColor: .underPageBackgroundColor).opacity(0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 18)
+                .allowsHitTesting(false)
             }
-            .overlay(alignment: .top) {
-                if chromeState.searchIsPresented {
-                    searchBar
-                        .padding(.top, chromeState.titleBarHeight)
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 8) {
+                    if documentManager.externalFileChangeDetected {
+                        externalFileChangeBanner
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    if chromeState.searchIsPresented {
+                        searchBar
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+                .animation(.snappy(duration: 0.2), value: chromeState.searchIsPresented)
+                .animation(.snappy(duration: 0.2), value: documentManager.externalFileChangeDetected)
             }
         } else {
             ContentUnavailableView {
@@ -235,14 +243,15 @@ private struct MainReaderPaneView: View {
     }
 
     private var searchBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
 
                 TextField("Search PDF", text: $searchController.query)
                     .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
                     .focused($searchFieldIsFocused)
                     .onSubmit {
                         if !searchController.results.isEmpty && !searchController.isSearching {
@@ -255,7 +264,10 @@ private struct MainReaderPaneView: View {
                         chromeState.searchIsPresented = false
                     }
 
-                if !searchController.query.isEmpty {
+                if searchController.isSearching {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if !searchController.query.isEmpty {
                     Button {
                         searchController.query = ""
                     } label: {
@@ -268,63 +280,76 @@ private struct MainReaderPaneView: View {
                     .help("Clear search")
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(
-                Color(nsColor: .textBackgroundColor),
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-            }
-            .frame(minWidth: 180, idealWidth: 260, maxWidth: 360)
+            .padding(.leading, 4)
+            .frame(width: 210)
 
-            if searchController.isSearching {
-                ProgressView()
-                    .controlSize(.mini)
+            if !searchController.resultSummary.isEmpty {
+                Text(searchController.resultSummary)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 2)
             }
 
-            Text(searchController.resultSummary)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 54, alignment: .trailing)
+            Divider()
+                .frame(height: 14)
 
-            Button {
-                documentManager.selectPreviousSearchResult()
-            } label: {
-                Label("Previous Result", systemImage: "chevron.up")
+            HStack(spacing: 2) {
+                Button {
+                    documentManager.selectPreviousSearchResult()
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(searchController.results.isEmpty)
+                .opacity(searchController.results.isEmpty ? 0.35 : 1)
+                .accessibilityLabel("Previous Result")
+                .help("Previous Result (⇧⌘G)")
+
+                Button {
+                    documentManager.selectNextSearchResult()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(searchController.results.isEmpty)
+                .opacity(searchController.results.isEmpty ? 0.35 : 1)
+                .accessibilityLabel("Next Result")
+                .help("Next Result (⌘G)")
             }
-            .labelStyle(.iconOnly)
-            .disabled(searchController.results.isEmpty)
-            .help("Previous Result (⇧⌘G)")
 
-            Button {
-                documentManager.selectNextSearchResult()
-            } label: {
-                Label("Next Result", systemImage: "chevron.down")
-            }
-            .labelStyle(.iconOnly)
-            .disabled(searchController.results.isEmpty)
-            .help("Next Result (⌘G)")
-
-            Spacer(minLength: 0)
+            Divider()
+                .frame(height: 14)
 
             Button {
                 chromeState.searchIsPresented = false
             } label: {
-                Label("Close Search", systemImage: "xmark")
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
             }
-            .labelStyle(.iconOnly)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close Search")
             .help("Close Search (Esc)")
         }
-        .controlSize(.small)
         .padding(.horizontal, 10)
-        .frame(height: 40)
-        .background(.bar)
-        .overlay(alignment: .bottom) {
-            Divider()
+        .frame(height: 36)
+        .background(.regularMaterial, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
         }
+        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+        .fixedSize()
         .task(id: searchController.query) {
             let trimmed = searchController.query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
@@ -332,6 +357,45 @@ private struct MainReaderPaneView: View {
             guard !Task.isCancelled else { return }
             documentManager.performSearchAsync()
         }
+    }
+
+    private var externalFileChangeBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.trianglehead.2.clockwise")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text("This PDF was modified externally.")
+                .font(.system(size: 12))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Button("Reload") {
+                Task { await documentManager.reloadFromDisk() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            Button {
+                documentManager.dismissExternalFileChange()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+            .help("Dismiss")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .frame(height: 34)
+        .background(.regularMaterial, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+        .fixedSize()
     }
 }
 
@@ -360,9 +424,29 @@ extension AnnotationTool {
 
     var opticalIconSize: CGFloat {
         switch self {
-        case .selection, .underline, .strikeout: 15
-        case .highlight, .note, .insertText: 16
+        case .note: 17.5
+        case .selection, .highlight, .underline, .strikeout, .insertText: 20
         }
+    }
+
+    private static let cachedToolbarIcons: [AnnotationTool: NSImage] = {
+        var cache: [AnnotationTool: NSImage] = [:]
+        for tool in AnnotationTool.allCases {
+            guard let image = Bundle.module.image(forResource: tool.iconName)?.copy() as? NSImage else {
+                continue
+            }
+            let size = tool.opticalIconSize
+            image.size = NSSize(width: size, height: size)
+            image.isTemplate = true
+            cache[tool] = image
+        }
+        return cache
+    }()
+
+    /// Pre-sized template image so AppKit-backed pickers (`.tabs`, `.segmented`)
+    /// respect the target point size instead of using the SVG's 24pt intrinsic size.
+    var toolbarIcon: NSImage? {
+        Self.cachedToolbarIcons[self]
     }
 
     var annotationKind: Annotation.Kind? {
@@ -388,7 +472,6 @@ private struct AnnotationToolControlView: View {
                     .labelStyle(.iconOnly)
                     .fixedSize()
                     .padding(.horizontal, 3)
-                    .padding(.vertical, 2)
                     .glassEffect(.regular, in: Capsule())
             } else {
                 annotationToolPicker
@@ -402,14 +485,18 @@ private struct AnnotationToolControlView: View {
     private var annotationToolPicker: some View {
         Picker("Annotation Tool", selection: $chromeState.annotationTool.animation()) {
             ForEach(AnnotationTool.allCases, id: \.self) { tool in
-                let size = tool.opticalIconSize
                 Label {
                     Text(tool.label)
                 } icon: {
-                    Image(tool.iconName, bundle: .module)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: size, height: size)
+                    if let icon = tool.toolbarIcon {
+                        Image(nsImage: icon)
+                    } else {
+                        let size = tool.opticalIconSize
+                        Image(tool.iconName, bundle: .module)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: size, height: size)
+                    }
                 }
                 .tag(tool)
                 .help(tool.label)

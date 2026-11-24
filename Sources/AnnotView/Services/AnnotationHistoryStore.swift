@@ -7,6 +7,7 @@ struct AnnotationHistoryOperation {
         case restore(snapshots: [Annotation])
         case update(sourceID: String, value: Annotation, inverse: Annotation)
         case move(sourceID: String, rect: CGRect, inverseRect: CGRect)
+        case statusUpdate(previous: [AnnotationStatusUpdate], inverse: [AnnotationStatusUpdate])
     }
 
     let actionName: String
@@ -20,6 +21,11 @@ struct AnnotationHistoryOperation {
             if let id = copy.statusTargetSourceID, let next = map[id] { copy.statusTargetSourceID = next }
             if let id = copy.inReplyToSourceID, let next = map[id] { copy.inReplyToSourceID = next }
             return copy
+        }
+        func remapStatusUpdates(_ updates: [AnnotationStatusUpdate]) -> [AnnotationStatusUpdate] {
+            updates.map {
+                AnnotationStatusUpdate(sourceID: map[$0.sourceID] ?? $0.sourceID, status: $0.status)
+            }
         }
         let nextMutation: Mutation = switch mutation {
         case let .delete(snapshots, sourceIDs):
@@ -43,6 +49,11 @@ struct AnnotationHistoryOperation {
                 sourceID: map[sourceID] ?? sourceID,
                 rect: rect,
                 inverseRect: inverseRect
+            )
+        case let .statusUpdate(previous, inverse):
+            .statusUpdate(
+                previous: remapStatusUpdates(previous),
+                inverse: remapStatusUpdates(inverse)
             )
         }
         return AnnotationHistoryOperation(actionName: actionName, mutation: nextMutation)

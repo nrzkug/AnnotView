@@ -1,9 +1,28 @@
 import AppKit
+import Darwin
 import PDFKit
 
 /// Background rasterizer using CoreGraphics (`CGPDFDocument` + `CGContext`) so
 /// sidebar thumbnail generation and annotation compositing run completely off the main thread.
 actor PDFPageRasterizer {
+    private struct FileSignature: Equatable, Sendable {
+        let size: Int64
+        let inode: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        static func current(for url: URL) -> FileSignature? {
+            var st = Darwin.stat()
+            guard stat(url.path, &st) == 0 else { return nil }
+            return FileSignature(
+                size: Int64(st.st_size),
+                inode: UInt64(st.st_ino),
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
+        }
+    }
+
     struct RenderDescriptor: Sendable {
         let pageIndex: Int
         let cropBox: CGRect
@@ -19,7 +38,7 @@ actor PDFPageRasterizer {
         let memoryCost: Int
     }
 
-    private var cachedDocument: (url: URL, document: CGPDFDocument)?
+    private var cachedDocument: (url: URL, signature: FileSignature?, document: CGPDFDocument)?
 
     func reset() {
         cachedDocument = nil
@@ -89,7 +108,10 @@ actor PDFPageRasterizer {
 
     private func pdfDocument(for url: URL) -> CGPDFDocument? {
         let canonical = url.resolvingSymlinksInPath()
-        if let cached = cachedDocument, cached.url == canonical {
+        let signature = FileSignature.current(for: canonical)
+        if let cached = cachedDocument,
+           cached.url == canonical,
+           cached.signature == signature {
             return cached.document
         }
         guard let doc = CGPDFDocument(canonical as CFURL) else {
@@ -103,7 +125,7 @@ actor PDFPageRasterizer {
             cachedDocument = nil
             return nil
         }
-        cachedDocument = (canonical, doc)
+        cachedDocument = (canonical, signature, doc)
         return doc
     }
 }

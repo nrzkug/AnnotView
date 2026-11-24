@@ -30,9 +30,12 @@ final class PDFDocumentManager: ObservableObject {
     @Published private(set) var annotations: [Annotation] = [] {
         didSet {
             annotationsByPage = Dictionary(grouping: annotations, by: \.pageIndex)
+            annotationsRevision &+= 1
         }
     }
+    @Published private(set) var annotationsRevision = 0
     @Published private(set) var isLoadingAnnotations = false
+    @Published private(set) var externalFileChangeDetected = false
     @Published private(set) var focusedAnnotation: Annotation?
     @Published private(set) var annotationNavigationID = 0
     @Published private(set) var annotationPresentationRequest: AnnotationPresentationRequest = .sidebarNavigation
@@ -66,6 +69,8 @@ final class PDFDocumentManager: ObservableObject {
     private var annotationLoadID = UUID()
     private var historyStore = AnnotationHistoryStore()
     private let thumbnailCache = PageThumbnailCache()
+    private let fileWatcher = DocumentFileWatcher()
+    private var markedTextTask: Task<Void, Never>?
     private(set) var annotationsByPage: [Int: [Annotation]] = [:]
     private var activeMutationTail: Task<Void, Never>?
 
@@ -107,6 +112,12 @@ final class PDFDocumentManager: ObservableObject {
         let task = Task<T, Never> { @MainActor [weak self] in
             await previous?.value
             guard let self, self.annotationLoadID == loadID else { return fallback }
+            self.fileWatcher.setSuppressed(true)
+            defer {
+                if self.annotationLoadID == loadID {
+                    self.fileWatcher.setSuppressed(false)
+                }
+            }
             return await operation()
         }
         let tailTask = Task<Void, Never> { @MainActor in
@@ -176,6 +187,9 @@ final class PDFDocumentManager: ObservableObject {
         document = loaded.document
         outlineItems = loaded.outlineItems
         documentURL = url
+        externalFileChangeDetected = false
+        markedTextTask?.cancel()
+        markedTextTask = nil
         annotations = []
         isSavingAnnotation = false
         updatingAnnotationIDs = []
@@ -191,7 +205,26 @@ final class PDFDocumentManager: ObservableObject {
         selectedPageIndex = 0
         errorMessage = nil
         recordRecentDocument(url)
+        fileWatcher.watch(url: url) { [weak self] in
+            guard let self, self.annotationLoadID == loadID else { return }
+            self.externalFileChangeDetected = true
+        }
         await loadAnnotations(id: loadID, task: annotationsTask)
+    }
+
+    func reloadFromDisk() async {
+        guard let url = documentURL else { return }
+        let preservedPage = selectedPageIndex
+        await PDFDocumentStoreCache.shared.invalidate(for: url)
+        await open(url: url)
+        if pageCount > 0 {
+            selectedPageIndex = min(max(0, preservedPage), pageCount - 1)
+        }
+    }
+
+    func dismissExternalFileChange() {
+        externalFileChangeDetected = false
+        fileWatcher.acknowledgeCurrentVersion()
     }
 
     func thumbnailRevision(for pageIndex: Int) -> Int {
@@ -307,6 +340,44 @@ final class PDFDocumentManager: ObservableObject {
         selectedAnnotationIDs = []
     }
 
+    var hasPendingAnnotations: Bool {
+        annotations.contains { $0.status == .none }
+    }
+
+    func goToNextPendingAnnotation() {
+        navigatePendingAnnotation(forward: true)
+    }
+
+    func goToPreviousPendingAnnotation() {
+        navigatePendingAnnotation(forward: false)
+    }
+
+    private func navigatePendingAnnotation(forward: Bool) {
+        let pending = annotations.filter { $0.status == .none }
+        guard !pending.isEmpty else { return }
+
+        let target: Annotation
+        if let selectedID = selectedAnnotationID,
+           let currentIndex = pending.firstIndex(where: { $0.id == selectedID }) {
+            let nextIndex = forward
+                ? (currentIndex + 1) % pending.count
+                : (currentIndex - 1 + pending.count) % pending.count
+            target = pending[nextIndex]
+        } else if let selectedID = selectedAnnotationID,
+                  let allIndex = annotations.firstIndex(where: { $0.id == selectedID }) {
+            if forward {
+                target = annotations[(allIndex + 1)...].first(where: { $0.status == .none })
+                    ?? pending[0]
+            } else {
+                target = annotations[..<allIndex].last(where: { $0.status == .none })
+                    ?? pending[pending.count - 1]
+            }
+        } else {
+            target = forward ? pending[0] : pending[pending.count - 1]
+        }
+        goTo(annotation: target)
+    }
+
     func move(_ annotation: Annotation, to bounds: CGRect) async -> Bool {
         guard let targetURL = documentURL, let sourceID = annotation.sourceID else {
             return false
@@ -410,10 +481,13 @@ final class PDFDocumentManager: ObservableObject {
             }
 
             var seenSourceIDs = Set<String>()
-            let updates = candidates.compactMap { annotation -> AnnotationStatusUpdate? in
+            var updates: [AnnotationStatusUpdate] = []
+            var previousUpdates: [AnnotationStatusUpdate] = []
+            for annotation in candidates {
                 guard let sourceID = annotation.statusTargetSourceID,
-                      seenSourceIDs.insert(sourceID).inserted else { return nil }
-                return AnnotationStatusUpdate(sourceID: sourceID, status: status)
+                      seenSourceIDs.insert(sourceID).inserted else { continue }
+                updates.append(AnnotationStatusUpdate(sourceID: sourceID, status: status))
+                previousUpdates.append(AnnotationStatusUpdate(sourceID: sourceID, status: annotation.status))
             }
             do {
                 try await self.annotationStatusUpdater.updateStatuses(
@@ -428,6 +502,14 @@ final class PDFDocumentManager: ObservableObject {
                     }
                 }
                 self.invalidateThumbnails(for: Set(candidates.map(\.pageIndex)))
+                if !previousUpdates.isEmpty {
+                    self.recordAnnotationHistory(
+                        AnnotationHistoryOperation(
+                            actionName: updates.count == 1 ? "Change Status" : "Change Statuses",
+                            mutation: .statusUpdate(previous: previousUpdates, inverse: updates)
+                        )
+                    )
+                }
                 return true
             } catch {
                 guard self.annotationLoadID == loadID else { return false }
@@ -673,8 +755,13 @@ final class PDFDocumentManager: ObservableObject {
     }
 
     func close() {
+        let closedURL = documentURL
         annotationLoadID = UUID()
         activeMutationTail = nil
+        markedTextTask?.cancel()
+        markedTextTask = nil
+        fileWatcher.stop()
+        externalFileChangeDetected = false
         searchController.reset()
         thumbnailCache.reset()
         clearAnnotationHistory()
@@ -690,6 +777,9 @@ final class PDFDocumentManager: ObservableObject {
         isLoadingAnnotations = false
         pageThumbnailRevisions.removeAll()
         errorMessage = nil
+        if let closedURL {
+            Task { await PDFDocumentStoreCache.shared.invalidate(for: closedURL) }
+        }
     }
 
     func selectNextSearchResult() {
@@ -989,6 +1079,31 @@ final class PDFDocumentManager: ObservableObject {
                 actionName: operation.actionName,
                 mutation: .move(sourceID: sourceID, rect: inverseRect, inverseRect: updated.bounds)
             )
+
+        case let .statusUpdate(previous, inverse):
+            try await annotationStatusUpdater.updateStatuses(in: targetURL, updates: previous)
+            guard annotationLoadID == loadID, self.documentURL == targetURL else {
+                throw AnnotationHistoryError.documentUnavailable
+            }
+            let statusByTargetID = Dictionary(
+                previous.map { ($0.sourceID, $0.status) },
+                uniquingKeysWith: { _, latest in latest }
+            )
+            var affectedPages = Set<Int>()
+            for index in annotations.indices {
+                guard let targetID = annotations[index].statusTargetSourceID,
+                      let nextStatus = statusByTargetID[targetID] else { continue }
+                annotations[index].status = nextStatus
+                affectedPages.insert(annotations[index].pageIndex)
+                if focusedAnnotation?.id == annotations[index].id {
+                    focusedAnnotation = annotations[index]
+                }
+            }
+            invalidateThumbnails(for: affectedPages)
+            return AnnotationHistoryOperation(
+                actionName: operation.actionName,
+                mutation: .statusUpdate(previous: inverse, inverse: previous)
+            )
         }
     }
 
@@ -1045,6 +1160,7 @@ final class PDFDocumentManager: ObservableObject {
                   let preservedID = preservedIDs[sourceID] else { continue }
             remapped[index].id = preservedID
         }
+        var pendingMarkedTextRequests: [AnnotationMarkedTextExtractor.Request] = []
         for index in remapped.indices {
             if let sourceID = remapped[index].sourceID {
                 let key = MarkedTextCacheKey(
@@ -1057,7 +1173,16 @@ final class PDFDocumentManager: ObservableObject {
                     continue
                 }
             }
-            remapped[index].markedText = markedText(for: remapped[index])
+            if remapped[index].quadPoints.count >= 4 {
+                pendingMarkedTextRequests.append(
+                    AnnotationMarkedTextExtractor.Request(
+                        id: remapped[index].id,
+                        sourceID: remapped[index].sourceID,
+                        pageIndex: remapped[index].pageIndex,
+                        quadPoints: remapped[index].quadPoints
+                    )
+                )
+            }
         }
 
         annotations = remapped
@@ -1077,6 +1202,75 @@ final class PDFDocumentManager: ObservableObject {
         let allPages = Set(oldByPage.keys).union(newByPage.keys)
         let changedPages = Set(allPages.filter { oldByPage[$0] != newByPage[$0] })
         invalidateThumbnails(for: changedPages)
+
+        scheduleMarkedTextExtraction(for: pendingMarkedTextRequests, loadID: annotationLoadID)
+    }
+
+    private func scheduleMarkedTextExtraction(
+        for requests: [AnnotationMarkedTextExtractor.Request],
+        loadID: UUID
+    ) {
+        markedTextTask?.cancel()
+        markedTextTask = nil
+        guard !requests.isEmpty else { return }
+
+        guard let targetURL = documentURL else {
+            // Fallback for in-memory documents without a backing URL.
+            var updated = annotations
+            var didChange = false
+            for request in requests {
+                guard let idx = updated.firstIndex(where: { $0.id == request.id }),
+                      let text = AnnotationMarkedTextExtractor.extractText(
+                          quadPoints: request.quadPoints,
+                          pageIndex: request.pageIndex,
+                          in: document
+                      ),
+                      updated[idx].markedText != text else { continue }
+                updated[idx].markedText = text
+                didChange = true
+            }
+            if didChange {
+                annotations = updated
+            }
+            return
+        }
+
+        markedTextTask = Task { @MainActor [weak self] in
+            let results = await AnnotationMarkedTextExtractor.extractAsync(
+                requests: requests,
+                documentURL: targetURL
+            )
+            guard !Task.isCancelled,
+                  let self,
+                  self.annotationLoadID == loadID,
+                  self.documentURL == targetURL,
+                  !results.isEmpty else { return }
+
+            var textByID: [UUID: String] = [:]
+            var textBySourceID: [String: String] = [:]
+            for result in results {
+                guard let text = result.text else { continue }
+                textByID[result.id] = text
+                if let sourceID = result.sourceID {
+                    textBySourceID[sourceID] = text
+                }
+            }
+            guard !textByID.isEmpty || !textBySourceID.isEmpty else { return }
+
+            var updated = self.annotations
+            var didChange = false
+            for index in updated.indices {
+                let candidate = textByID[updated[index].id]
+                    ?? updated[index].sourceID.flatMap { textBySourceID[$0] }
+                if let candidate, updated[index].markedText != candidate {
+                    updated[index].markedText = candidate
+                    didChange = true
+                }
+            }
+            if didChange {
+                self.annotations = updated
+            }
+        }
     }
 
     private func clearAnnotationHistory() {
@@ -1089,33 +1283,6 @@ final class PDFDocumentManager: ObservableObject {
         canRedoAnnotationChange = historyStore.canRedo
         undoAnnotationTitle = historyStore.undoTitle
         redoAnnotationTitle = historyStore.redoTitle
-    }
-
-    /// Extracts the page text covered by the annotation's quads so the
-    /// sidebar can show which passage a comment refers to.
-    private func markedText(for annotation: Annotation) -> String? {
-        let points = annotation.quadPoints
-        guard points.count >= 4,
-              let page = document?.page(at: annotation.pageIndex) else { return nil }
-        var parts: [String] = []
-        for index in stride(from: 0, through: points.count - 4, by: 4) {
-            let quad = points[index...index + 3]
-            let xs = quad.map(\.x)
-            let ys = quad.map(\.y)
-            let rect = CGRect(
-                x: xs.min() ?? 0,
-                y: ys.min() ?? 0,
-                width: (xs.max() ?? 0) - (xs.min() ?? 0),
-                height: (ys.max() ?? 0) - (ys.min() ?? 0)
-            )
-            guard let text = page.selection(for: rect)?.string else { continue }
-            parts.append(text)
-        }
-        let joined = parts.joined(separator: " ")
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        return joined.isEmpty ? nil : joined
     }
 
     private func markupSelection(from annotation: Annotation) -> PDFMarkupSelection? {

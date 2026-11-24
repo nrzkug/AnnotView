@@ -810,13 +810,19 @@ struct SwiftPDFCoreTests {
         #expect(restored.status == .completed)
         #expect(restored.contents == #"Define "beta" 中文"#)
 
+        // Undo status change steps back to Pending
+        await manager.undoAnnotationChange()
+        #expect(manager.annotations.first?.status == Annotation.Status.none)
+
         // Undo second edit steps back to "alpha"
         await manager.undoAnnotationChange()
         #expect(manager.annotations.first?.contents == #"Define "alpha" here"#)
 
-        // Redo restores "beta"
+        // Redo restores "beta" and then .completed status
         await manager.redoAnnotationChange()
         #expect(manager.annotations.first?.contents == #"Define "beta" 中文"#)
+        await manager.redoAnnotationChange()
+        #expect(manager.annotations.first?.status == .completed)
 
         // DisplayDocumentPreparer strips annotations cleanly
         let strippedData = try await SwiftPDFDisplayDocumentPreparer().displayData(for: url)

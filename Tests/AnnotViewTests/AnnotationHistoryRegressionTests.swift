@@ -51,9 +51,33 @@ struct AnnotationHistoryRegressionTests {
         let rA = manager.annotations.first { $0.contents == "A-page0" }
         #expect(rB?.status == .accepted)
         #expect(rA?.status == Annotation.Status.none)
-        // Status changes are not in undo history, so this undoes B's edit; it must not touch A.
+        // Undo B's status change (with remapped sourceID), then B's edit; neither may touch A.
+        await manager.undoAnnotationChange()
+        #expect(manager.annotations.first { $0.pageIndex == 1 }?.status == Annotation.Status.none)
+        #expect(manager.annotations.first { $0.pageIndex == 1 }?.contents == "B-page1")
+        #expect(manager.annotations.first { $0.pageIndex == 0 }?.contents == "A-page0")
+
         await manager.undoAnnotationChange()
         #expect(manager.annotations.first { $0.pageIndex == 1 }?.contents == nil)
         #expect(manager.annotations.first { $0.pageIndex == 0 }?.contents == "A-page0")
+    }
+
+    @Test func statusChangeSupportsUndoAndRedo() async throws {
+        let (dir, url) = try makeDoc(pages: 1)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let manager = PDFDocumentManager()
+        await manager.open(url: url)
+
+        let first = try #require(await manager.createNote(at: PDFPagePoint(pageIndex: 0, point: CGPoint(x: 80, y: 80))))
+        let second = try #require(await manager.createNote(at: PDFPagePoint(pageIndex: 0, point: CGPoint(x: 160, y: 160))))
+        #expect(await manager.updateStatus(of: [first, second], to: .completed))
+        #expect(manager.annotations.allSatisfy { $0.status == .completed })
+        #expect(manager.undoAnnotationTitle == "Undo Change Statuses")
+
+        await manager.undoAnnotationChange()
+        #expect(manager.annotations.allSatisfy { $0.status == .none })
+
+        await manager.redoAnnotationChange()
+        #expect(manager.annotations.allSatisfy { $0.status == .completed })
     }
 }

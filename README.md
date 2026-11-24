@@ -34,8 +34,6 @@ swift build -c release --product AnnotView
 swift test
 ```
 
-AnnotView uses a pure-Swift PDF annotation engine with zero native C/C++ dependencies.
-
 ## License
 
 AnnotView is licensed under the [MIT License](LICENSE).

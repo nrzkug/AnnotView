@@ -74,6 +74,13 @@ struct ReaderCommands: Commands {
                 .keyboardShortcut("g", modifiers: [.command, .shift])
                 .disabled(searchController.results.isEmpty)
             Divider()
+            Button("Next Pending Annotation") { documentManager.goToNextPendingAnnotation() }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(!documentManager.hasPendingAnnotations)
+            Button("Previous Pending Annotation") { documentManager.goToPreviousPendingAnnotation() }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!documentManager.hasPendingAnnotations)
+            Divider()
             Button("Zoom In") { documentManager.requestZoom(.inwards) }
                 .keyboardShortcut("+", modifiers: .command)
                 .disabled(documentManager.document == nil)

@@ -154,6 +154,87 @@ final class PDFDocumentStore: @unchecked Sendable {
         }
     }
 
+    /// Incrementally constructs a new `PDFDocumentStore` by parsing only the newly
+    /// appended xref section in `suffix` and reusing untouched xref/object caches from `base`.
+    init?(appending suffix: Data, to base: PDFDocumentStore) {
+        guard !suffix.isEmpty else { return nil }
+        var combined = Data(capacity: base.rawData.count + suffix.count)
+        combined.append(base.rawData)
+        combined.append(suffix)
+
+        guard let newStartXRef = Self.findStartXRef(in: suffix) ?? Self.findStartXRef(in: combined) else {
+            return nil
+        }
+
+        let filePos = base.pdfHeaderOffset + newStartXRef
+        guard filePos >= base.rawData.count, filePos < combined.count else {
+            return nil
+        }
+
+        var sectionEntries: [Int: PDFXRefEntry] = [:]
+        var sectionTrailer: [String: PDFObject] = [:]
+        var sectionUsesXRefStreams = base.usesXRefStreams
+
+        var lexer = PDFLexer(data: combined, offset: filePos)
+        lexer.skipWhitespaceAndComments()
+        let savedPos = lexer.position
+        let firstToken = lexer.readToken()
+
+        if firstToken == "xref" {
+            guard Self.parseClassicXRefSection(lexer: &lexer, entries: &sectionEntries, trailer: &sectionTrailer) else {
+                return nil
+            }
+            sectionUsesXRefStreams = false
+        } else {
+            lexer.position = savedPos
+            guard Self.parseXRefStreamSection(
+                in: combined,
+                headerOffset: base.pdfHeaderOffset,
+                offset: newStartXRef,
+                entries: &sectionEntries,
+                trailer: &sectionTrailer
+            ) else {
+                return nil
+            }
+            sectionUsesXRefStreams = true
+        }
+
+        var mergedXRef = base.xrefTable
+        for (objNum, entry) in sectionEntries {
+            mergedXRef[objNum] = entry
+        }
+
+        var mergedTrailer = base.trailer
+        for (k, v) in sectionTrailer {
+            mergedTrailer[k] = v
+        }
+
+        self.rawData = combined
+        self.pdfHeaderOffset = base.pdfHeaderOffset
+        self.xrefTable = mergedXRef
+        self.trailer = mergedTrailer
+        self.usesXRefStreams = sectionUsesXRefStreams
+        self.lastStartXRef = newStartXRef
+        self.securityHandler = base.securityHandler
+        self.encryptObjNum = base.encryptObjNum
+
+        let maxXRefKey = mergedXRef.keys.max() ?? base.maxObjectNumber
+        let trailerSizeMax = max(0, (mergedTrailer["Size"]?.intValue ?? 0) - 1)
+        self.maxObjectNumber = max(base.maxObjectNumber, max(maxXRefKey, trailerSizeMax))
+
+        base.lock.lock()
+        var nextObjectCache = base.objectCache
+        var nextObjStmCache = base.objStmCache
+        base.lock.unlock()
+
+        for objNum in sectionEntries.keys {
+            nextObjectCache.removeValue(forKey: objNum)
+            nextObjStmCache.removeValue(forKey: objNum)
+        }
+        self.objectCache = nextObjectCache
+        self.objStmCache = nextObjStmCache
+    }
+
     // MARK: - Public Object Access
 
     func object(number objNum: Int, generation genNum: Int = 0) -> PDFObject? {

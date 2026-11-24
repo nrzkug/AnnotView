@@ -358,6 +358,14 @@ struct AnnotationCreationTests {
         #expect(restoredCaret.status == .completed)
         #expect(restoredCaret.contents == #"Define "beta" here"#)
 
+        // Undo the three status changes using remapped sourceIDs
+        await manager.undoAnnotationChange()
+        #expect(manager.annotations.first?.status == Annotation.Status.none)
+        await manager.undoAnnotationChange()
+        #expect(manager.annotations.first?.status == .accepted)
+        await manager.undoAnnotationChange()
+        #expect(manager.annotations.first?.status == Annotation.Status.none)
+
         // Undo second edit must step back to "alpha" (not skip to "") using remapped sourceID
         await manager.undoAnnotationChange()
         #expect(manager.annotations.first?.contents == #"Define "alpha" here"#)

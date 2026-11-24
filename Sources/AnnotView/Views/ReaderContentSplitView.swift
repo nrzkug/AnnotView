@@ -327,7 +327,7 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
         actions.append(action)
         let label = isSidebar ? "Pages and Outline" : "Annotations"
         let icon = Bundle.module.image(forResource: isSidebar ? "panel-left" : "panel-right")
-        icon?.size = NSSize(width: 19, height: 19)
+        icon?.size = NSSize(width: 18, height: 18)
         icon?.isTemplate = true
         item.image = icon
         item.label = label

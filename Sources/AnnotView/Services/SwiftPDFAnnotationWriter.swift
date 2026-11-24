@@ -2,7 +2,6 @@ import CoreGraphics
 import Foundation
 
 /// Pure-Swift PDF annotation writer using append-only PDF incremental updates.
-/// Maintains 100% behavioral parity with `MuPDFAnnotationWriter`.
 actor SwiftPDFAnnotationWriter: AnnotationWriting {
     private let storeCache: PDFDocumentStoreCache
 
@@ -36,9 +35,10 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
         let store = try await storeCache.store(for: documentURL)
         let writer = PDFIncrementalWriter(store: store)
         let pages = store.pages()
+        var annotIndex = writer.annotationIndex(for: pages)
 
         for mutation in mutations {
-            try apply(mutation, pages: pages, writer: writer)
+            try apply(mutation, pages: pages, annotIndex: &annotIndex, writer: writer)
         }
 
         let suffix = try writer.saveIncrementally(to: documentURL)
@@ -52,6 +52,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
     private func apply(
         _ mutation: AnnotationMutation,
         pages: [PDFPageRecord],
+        annotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)],
         writer: PDFIncrementalWriter
     ) throws {
         switch mutation {
@@ -64,6 +65,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
                 color: color,
                 createdAt: createdAt,
                 pages: pages,
+                annotIndex: &annotIndex,
                 writer: writer
             )
         case let .createNote(location, contents, author, color, createdAt):
@@ -74,6 +76,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
                 color: color,
                 createdAt: createdAt,
                 pages: pages,
+                annotIndex: &annotIndex,
                 writer: writer
             )
         case let .createCaret(location, contents, author, color, createdAt):
@@ -84,6 +87,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
                 color: color,
                 createdAt: createdAt,
                 pages: pages,
+                annotIndex: &annotIndex,
                 writer: writer
             )
         case let .update(sourceID, contents, author, color, modifiedAt):
@@ -93,7 +97,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
                 author: author,
                 color: color,
                 modifiedAt: modifiedAt,
-                pages: pages,
+                annotIndex: annotIndex,
                 writer: writer
             )
         case let .move(sourceID, rect, modifiedAt):
@@ -101,11 +105,11 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
                 sourceID: sourceID,
                 rect: rect,
                 modifiedAt: modifiedAt,
-                pages: pages,
+                annotIndex: annotIndex,
                 writer: writer
             )
         case let .delete(sourceID):
-            try applyDelete(sourceID: sourceID, pages: pages, writer: writer)
+            try applyDelete(sourceID: sourceID, annotIndex: &annotIndex, writer: writer)
         }
     }
 
@@ -117,6 +121,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
         color: Annotation.Color,
         createdAt: Date,
         pages: [PDFPageRecord],
+        annotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)],
         writer: PDFIncrementalWriter
     ) throws {
         guard !selection.isEmpty else {
@@ -194,6 +199,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
 
             let annotRef = writer.allocateObject(.dict(annotDict))
             writer.appendAnnot(annotRef, to: page)
+            annotIndex[annotRef.objNum] = (page: page, genNum: annotRef.genNum)
         }
     }
 
@@ -204,6 +210,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
         color: Annotation.Color,
         createdAt: Date,
         pages: [PDFPageRecord],
+        annotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)],
         writer: PDFIncrementalWriter
     ) throws {
         guard location.pageIndex >= 0, location.pageIndex < pages.count else {
@@ -247,6 +254,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
 
         let annotRef = writer.allocateObject(.dict(annotDict))
         writer.appendAnnot(annotRef, to: page)
+        annotIndex[annotRef.objNum] = (page: page, genNum: annotRef.genNum)
     }
 
     private func applyCreateCaret(
@@ -256,6 +264,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
         color: Annotation.Color,
         createdAt: Date,
         pages: [PDFPageRecord],
+        annotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)],
         writer: PDFIncrementalWriter
     ) throws {
         guard location.pageIndex >= 0, location.pageIndex < pages.count else {
@@ -297,6 +306,7 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
 
         let annotRef = writer.allocateObject(.dict(annotDict))
         writer.appendAnnot(annotRef, to: page)
+        annotIndex[annotRef.objNum] = (page: page, genNum: annotRef.genNum)
     }
 
     private func applyUpdate(
@@ -305,10 +315,11 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
         author: String,
         color: Annotation.Color?,
         modifiedAt: Date,
-        pages: [PDFPageRecord],
+        annotIndex: [Int: (page: PDFPageRecord, genNum: Int)],
         writer: PDFIncrementalWriter
     ) throws {
-        guard let found = findAnnotation(sourceID: sourceID, pages: pages, writer: writer) else {
+        guard let targetObjNum = Self.parseObjectNumber(from: sourceID),
+              let found = writer.findAnnotation(objNum: targetObjNum, in: annotIndex) else {
             throw WriterError.annotationNotFound(sourceID)
         }
 
@@ -350,10 +361,11 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
         sourceID: String,
         rect: CGRect,
         modifiedAt: Date,
-        pages: [PDFPageRecord],
+        annotIndex: [Int: (page: PDFPageRecord, genNum: Int)],
         writer: PDFIncrementalWriter
     ) throws {
-        guard let found = findAnnotation(sourceID: sourceID, pages: pages, writer: writer) else {
+        guard let targetObjNum = Self.parseObjectNumber(from: sourceID),
+              let found = writer.findAnnotation(objNum: targetObjNum, in: annotIndex) else {
             throw WriterError.annotationNotFound(sourceID)
         }
 
@@ -365,43 +377,18 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
 
     private func applyDelete(
         sourceID: String,
-        pages: [PDFPageRecord],
+        annotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)],
         writer: PDFIncrementalWriter
     ) throws {
-        guard let found = findAnnotation(sourceID: sourceID, pages: pages, writer: writer) else {
+        guard let targetObjNum = Self.parseObjectNumber(from: sourceID),
+              let found = writer.findAnnotation(objNum: targetObjNum, in: annotIndex) else {
             throw WriterError.annotationNotFound(sourceID)
         }
         writer.removeAnnot(objNum: found.objNum, from: found.page)
+        annotIndex.removeValue(forKey: found.objNum)
     }
 
-    // MARK: - Lookup & Appearance Helpers
-
-    private struct FoundAnnotation {
-        let page: PDFPageRecord
-        let objNum: Int
-        let genNum: Int
-        let dict: [String: PDFObject]
-    }
-
-    private func findAnnotation(
-        sourceID: String,
-        pages: [PDFPageRecord],
-        writer: PDFIncrementalWriter
-    ) -> FoundAnnotation? {
-        guard let targetObjNum = Self.parseObjectNumber(from: sourceID) else {
-            return nil
-        }
-        for page in pages {
-            for entry in writer.pageAnnots(for: page) {
-                if case let .indirectRef(objNum, genNum) = entry, objNum == targetObjNum {
-                    if let dict = writer.currentObject(number: objNum, generation: genNum)?.dictValue {
-                        return FoundAnnotation(page: page, objNum: objNum, genNum: genNum, dict: dict)
-                    }
-                }
-            }
-        }
-        return nil
-    }
+    // MARK: - Appearance Helpers
 
     private func appearanceColorMatches(
         in dict: [String: PDFObject],

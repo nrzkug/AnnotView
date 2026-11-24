@@ -8,17 +8,26 @@ struct AnnotationSidebar: View {
     @State private var hoveringFilter = false
     @State private var filterMenuTarget = AnnotationStatusMenuTarget()
     @State private var filterAnchorView: NSView?
+    @State private var searchQuery = ""
     @State private var cachedSnapshot: SidebarSnapshot?
 
+    private var normalizedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var snapshot: SidebarSnapshot {
+        let query = normalizedSearchQuery
         if let cachedSnapshot,
-           cachedSnapshot.annotations == documentManager.annotations,
-           cachedSnapshot.statusFilter == statusFilter {
+           cachedSnapshot.annotationsRevision == documentManager.annotationsRevision,
+           cachedSnapshot.statusFilter == statusFilter,
+           cachedSnapshot.searchQuery == query {
             return cachedSnapshot
         }
         return SidebarSnapshot.build(
             annotations: documentManager.annotations,
-            statusFilter: statusFilter
+            annotationsRevision: documentManager.annotationsRevision,
+            statusFilter: statusFilter,
+            searchQuery: query
         )
     }
 
@@ -42,6 +51,7 @@ struct AnnotationSidebar: View {
             } else {
                 VStack(spacing: 0) {
                     statusFilterHeader(snapshot: current)
+                    annotationSearchField
                     Divider()
 
                     if current.threads.isEmpty {
@@ -91,8 +101,9 @@ struct AnnotationSidebar: View {
             }
         }
         .onAppear { refreshSnapshot() }
-        .onChange(of: documentManager.annotations) { refreshSnapshot() }
+        .onChange(of: documentManager.annotationsRevision) { refreshSnapshot() }
         .onChange(of: statusFilter) { refreshSnapshot() }
+        .onChange(of: searchQuery) { refreshSnapshot() }
         .onChange(of: current.visibleAnnotationIDs) { _, ids in
             documentManager.retainSelectedAnnotations(ids)
         }
@@ -101,7 +112,9 @@ struct AnnotationSidebar: View {
     private func refreshSnapshot() {
         let next = SidebarSnapshot.build(
             annotations: documentManager.annotations,
-            statusFilter: statusFilter
+            annotationsRevision: documentManager.annotationsRevision,
+            statusFilter: statusFilter,
+            searchQuery: normalizedSearchQuery
         )
         if cachedSnapshot != next {
             cachedSnapshot = next
@@ -120,9 +133,46 @@ struct AnnotationSidebar: View {
         )
     }
 
+    private var annotationSearchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            TextField("Filter comments or authors", text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5))
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear annotation filter")
+                .help("Clear filter")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 24)
+        .background(
+            Color.primary.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
     private var emptyFilterState: some View {
         VStack(spacing: 10) {
-            if let statusFilter {
+            if !normalizedSearchQuery.isEmpty {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.tertiary)
+                Text("No matching annotations")
+                    .font(.system(size: 12, weight: .semibold))
+            } else if let statusFilter {
                 Image(statusFilter.iconName, bundle: .module)
                     .resizable()
                     .scaledToFit()
@@ -133,6 +183,7 @@ struct AnnotationSidebar: View {
             }
             Button("Show All Annotations") {
                 self.statusFilter = nil
+                self.searchQuery = ""
             }
             .buttonStyle(.link)
             .font(.system(size: 12))
@@ -249,13 +300,16 @@ struct AnnotationSidebar: View {
     }
 
     private func summaryText(for snapshot: SidebarSnapshot) -> String {
-        if statusFilter != nil {
+        if statusFilter != nil || !snapshot.searchQuery.isEmpty {
             return "\(snapshot.filteredCount) of \(snapshot.totalCount)"
         }
         return "\(snapshot.pendingCount) pending · \(snapshot.totalCount - snapshot.pendingCount) reviewed"
     }
 
     private func summaryHelp(for snapshot: SidebarSnapshot) -> String {
+        if !snapshot.searchQuery.isEmpty {
+            return "Showing \(snapshot.filteredCount) of \(snapshot.totalCount) matching annotations"
+        }
         if let statusFilter {
             return "Showing \(snapshot.filteredCount) of \(snapshot.totalCount) \(statusFilter.displayName.lowercased()) annotations"
         }
@@ -264,8 +318,9 @@ struct AnnotationSidebar: View {
 }
 
 private struct SidebarSnapshot: Equatable {
-    let annotations: [Annotation]
+    let annotationsRevision: Int
     let statusFilter: Annotation.Status?
+    let searchQuery: String
     let threads: [AnnotationThread]
     let pageGroups: [AnnotationPageGroup]
     let visibleAnnotationIDs: Set<UUID>
@@ -275,24 +330,31 @@ private struct SidebarSnapshot: Equatable {
 
     static func build(
         annotations: [Annotation],
-        statusFilter: Annotation.Status?
+        annotationsRevision: Int,
+        statusFilter: Annotation.Status?,
+        searchQuery: String
     ) -> SidebarSnapshot {
+        let hasFilter = statusFilter != nil || !searchQuery.isEmpty
         var pending = 0
         var filteredCount = 0
         var filteredAnnotations: [Annotation] = []
-        if statusFilter != nil {
+        if hasFilter {
             filteredAnnotations.reserveCapacity(annotations.count)
         }
         for annotation in annotations {
             if annotation.status == .none {
                 pending += 1
             }
-            if let statusFilter, annotation.status == statusFilter {
-                filteredCount += 1
-                filteredAnnotations.append(annotation)
+            if hasFilter {
+                let matchesStatus = statusFilter == nil || annotation.status == statusFilter
+                let matchesQuery = searchQuery.isEmpty || matches(annotation, query: searchQuery)
+                if matchesStatus && matchesQuery {
+                    filteredCount += 1
+                    filteredAnnotations.append(annotation)
+                }
             }
         }
-        let threads: [AnnotationThread] = if statusFilter != nil {
+        let threads: [AnnotationThread] = if hasFilter {
             filteredAnnotations.map { AnnotationThread(root: $0, replies: []) }
         } else {
             AnnotationThreading.group(annotations)
@@ -310,15 +372,32 @@ private struct SidebarSnapshot: Equatable {
             .sorted { $0.pageIndex < $1.pageIndex }
 
         return SidebarSnapshot(
-            annotations: annotations,
+            annotationsRevision: annotationsRevision,
             statusFilter: statusFilter,
+            searchQuery: searchQuery,
             threads: threads,
             pageGroups: pageGroups,
             visibleAnnotationIDs: visibleIDs,
             totalCount: annotations.count,
             pendingCount: pending,
-            filteredCount: statusFilter == nil ? annotations.count : filteredCount
+            filteredCount: hasFilter ? filteredCount : annotations.count
         )
+    }
+
+    private static func matches(_ annotation: Annotation, query: String) -> Bool {
+        if let contents = annotation.contents,
+           contents.localizedCaseInsensitiveContains(query) {
+            return true
+        }
+        if let markedText = annotation.markedText,
+           markedText.localizedCaseInsensitiveContains(query) {
+            return true
+        }
+        if let author = annotation.author,
+           author.localizedCaseInsensitiveContains(query) {
+            return true
+        }
+        return false
     }
 }
 

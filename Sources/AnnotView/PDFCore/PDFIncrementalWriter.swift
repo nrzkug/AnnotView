@@ -122,6 +122,39 @@ final class PDFIncrementalWriter {
         setPageAnnots(annots, for: page)
     }
 
+    /// A resolved annotation object together with its owning page record.
+    struct IndexedAnnotation {
+        let page: PDFPageRecord
+        let objNum: Int
+        let genNum: Int
+        let dict: [String: PDFObject]
+    }
+
+    /// Builds an `O(1)` lookup table mapping annotation object numbers to their owning page and generation.
+    func annotationIndex(for pages: [PDFPageRecord]) -> [Int: (page: PDFPageRecord, genNum: Int)] {
+        var index: [Int: (page: PDFPageRecord, genNum: Int)] = [:]
+        for page in pages {
+            for entry in pageAnnots(for: page) {
+                if case let .indirectRef(objNum, genNum) = entry, index[objNum] == nil {
+                    index[objNum] = (page: page, genNum: genNum)
+                }
+            }
+        }
+        return index
+    }
+
+    /// Looks up the latest dictionary for an annotation object number using a prebuilt index.
+    func findAnnotation(
+        objNum: Int,
+        in index: [Int: (page: PDFPageRecord, genNum: Int)]
+    ) -> IndexedAnnotation? {
+        guard let entry = index[objNum],
+              let dict = currentObject(number: objNum, generation: entry.genNum)?.dictValue else {
+            return nil
+        }
+        return IndexedAnnotation(page: entry.page, objNum: objNum, genNum: entry.genNum, dict: dict)
+    }
+
     /// Removes the annotation with object number `objNum` from `page`'s `/Annots` array.
     @discardableResult
     func removeAnnot(objNum: Int, from page: PDFPageRecord) -> Bool {

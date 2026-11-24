@@ -106,6 +106,10 @@ struct Annotation: Identifiable, Hashable, Sendable {
     var pageIndex: Int
     var bounds: CGRect
     var quadPoints: [CGPoint]
+    /// Freehand ink strokes parsed from PDF `/InkList` (each inner array is a polyline in page space).
+    var inkStrokes: [[CGPoint]]
+    /// Stroke width for ink annotations (parsed from `/BS /W` or `/Border`, defaults to 1.5pt).
+    var strokeWidth: CGFloat
     var contents: String?
     /// Text covered by the annotation's quad points, extracted for display.
     var markedText: String?
@@ -123,6 +127,8 @@ struct Annotation: Identifiable, Hashable, Sendable {
         pageIndex: Int,
         bounds: CGRect,
         quadPoints: [CGPoint] = [],
+        inkStrokes: [[CGPoint]] = [],
+        strokeWidth: CGFloat = 1.5,
         contents: String? = nil,
         markedText: String? = nil,
         author: String? = nil,
@@ -138,6 +144,8 @@ struct Annotation: Identifiable, Hashable, Sendable {
         self.pageIndex = pageIndex
         self.bounds = bounds
         self.quadPoints = quadPoints
+        self.inkStrokes = inkStrokes
+        self.strokeWidth = strokeWidth
         self.contents = contents
         self.markedText = markedText
         self.author = author

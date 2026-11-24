@@ -168,6 +168,40 @@ struct AnnotationOverlayRendererTests {
         #expect(isInked(apexColumn, apexRow))
         #expect(!isInked(apexColumn, apexRow - 1))
     }
+
+    @Test func inkAnnotationDrawsVisibleStrokesAndHitTestsPolyline() throws {
+        let annotation = Annotation(
+            kind: .ink,
+            pageIndex: 0,
+            bounds: CGRect(x: 10, y: 10, width: 40, height: 40),
+            inkStrokes: [[CGPoint(x: 12, y: 12), CGPoint(x: 48, y: 48)]],
+            strokeWidth: 2.5,
+            color: .init(red: 0.9, green: 0.1, blue: 0.1, alpha: 1)
+        )
+
+        let size = CGSize(width: 64, height: 64)
+        let context = try #require(CGContext(
+            data: nil, width: Int(size.width), height: Int(size.height),
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        AnnotationOverlayRenderer.draw([annotation], context: context)
+        let image = try #require(context.makeImage())
+        let data = try #require(image.dataProvider?.data as Data?)
+
+        var inkedPixels = 0
+        for row in 0..<Int(size.height) {
+            for col in 0..<Int(size.width) {
+                let idx = row * image.bytesPerRow + col * 4
+                if data[idx + 3] > 0 && data[idx] > 100 {
+                    inkedPixels += 1
+                }
+            }
+        }
+        #expect(inkedPixels >= 30)
+        #expect(AnnotationOverlayRenderer.contains(CGPoint(x: 30, y: 30), in: annotation))
+        #expect(!AnnotationOverlayRenderer.contains(CGPoint(x: 12, y: 48), in: annotation))
+    }
 }
 
 struct PDFDocumentManagerTests {
@@ -670,6 +704,29 @@ struct PDFDocumentManagerTests {
         )
         #expect(AnnotationOverlayRenderer.contains(CGPoint(x: 154, y: 153), in: caret))
         #expect(!AnnotationOverlayRenderer.contains(CGPoint(x: 180, y: 180), in: caret))
+    }
+
+    @Test @MainActor
+    func pendingAnnotationNavigationCyclesOnlyPendingItems() async {
+        let a = Annotation(sourceID: "1 0 R", kind: .note, pageIndex: 0, bounds: CGRect(x: 10, y: 10, width: 12, height: 12), status: .none)
+        let b = Annotation(sourceID: "2 0 R", kind: .note, pageIndex: 0, bounds: CGRect(x: 20, y: 20, width: 12, height: 12), status: .completed)
+        let c = Annotation(sourceID: "3 0 R", kind: .note, pageIndex: 1, bounds: CGRect(x: 30, y: 30, width: 12, height: 12), status: .none)
+        let manager = PDFDocumentManager(
+            annotationParser: FixedAnnotationParser(annotations: [a, b, c]),
+            displayDocumentPreparer: EmptyDisplayDocumentPreparer(),
+            documentBuilder: EmptyDocumentBuilder()
+        )
+        await manager.open(url: URL(fileURLWithPath: "/tmp/pending-nav.pdf"))
+
+        #expect(manager.hasPendingAnnotations)
+        manager.goToNextPendingAnnotation()
+        #expect(manager.selectedAnnotationID == a.id)
+        manager.goToNextPendingAnnotation()
+        #expect(manager.selectedAnnotationID == c.id)
+        manager.goToNextPendingAnnotation()
+        #expect(manager.selectedAnnotationID == a.id)
+        manager.goToPreviousPendingAnnotation()
+        #expect(manager.selectedAnnotationID == c.id)
     }
 }
 

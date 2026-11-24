@@ -32,6 +32,7 @@ actor PDFDocumentStoreCache {
     }
 
     private let maxEntries = 4
+    private let maxTotalBytes = 128 * 1_024 * 1_024
     private var entries: [String: Entry] = [:]
     private var lruKeys: [String] = []
 
@@ -69,8 +70,18 @@ actor PDFDocumentStoreCache {
         insert(Entry(store: parsed, signature: signature, password: password), for: key)
     }
 
-    /// Updates the cached `PDFDocumentStore` by appending an incremental suffix onto `baseStore.rawData`.
+    /// Updates the cached `PDFDocumentStore` by incrementally merging `suffix` onto `baseStore`
+    /// without re-parsing the full xref chain, falling back to a full parse if needed.
     func update(appending suffix: Data, to baseStore: PDFDocumentStore, for url: URL, password: String = "") {
+        let key = cacheKey(for: url)
+        guard let signature = FileSignature.current(for: url) else {
+            remove(key)
+            return
+        }
+        if let merged = PDFDocumentStore(appending: suffix, to: baseStore) {
+            insert(Entry(store: merged, signature: signature, password: password), for: key)
+            return
+        }
         var nextData = Data(capacity: baseStore.rawData.count + suffix.count)
         nextData.append(baseStore.rawData)
         nextData.append(suffix)
@@ -98,10 +109,14 @@ actor PDFDocumentStoreCache {
     private func insert(_ entry: Entry, for key: String) {
         entries[key] = entry
         touch(key)
-        while lruKeys.count > maxEntries {
+        while lruKeys.count > maxEntries || (lruKeys.count > 1 && totalCachedBytes > maxTotalBytes) {
             let evicted = lruKeys.removeFirst()
             entries.removeValue(forKey: evicted)
         }
+    }
+
+    private var totalCachedBytes: Int {
+        entries.values.reduce(0) { $0 + $1.store.rawData.count }
     }
 
     private func remove(_ key: String) {

@@ -1,7 +1,6 @@
 import Foundation
 
 /// Pure-Swift PDF annotation review-status writer using incremental updates.
-/// Maintains 100% behavioral parity with `MuPDFAnnotationStatusWriter`.
 actor SwiftPDFAnnotationStatusWriter: AnnotationStatusUpdating {
     private let storeCache: PDFDocumentStoreCache
 
@@ -28,11 +27,11 @@ actor SwiftPDFAnnotationStatusWriter: AnnotationStatusUpdating {
 
         let store = try await storeCache.store(for: documentURL)
         let writer = PDFIncrementalWriter(store: store)
-        let pages = store.pages()
+        let annotIndex = writer.annotationIndex(for: store.pages())
 
         for update in updates {
             guard let targetObjNum = SwiftPDFAnnotationWriter.parseObjectNumber(from: update.sourceID),
-                  let found = findAnnotation(objNum: targetObjNum, pages: pages, writer: writer) else {
+                  let found = writer.findAnnotation(objNum: targetObjNum, in: annotIndex) else {
                 throw StatusWriterError.annotationNotFound(update.sourceID)
             }
 
@@ -46,22 +45,5 @@ actor SwiftPDFAnnotationStatusWriter: AnnotationStatusUpdating {
         if !suffix.isEmpty {
             await storeCache.update(appending: suffix, to: store, for: documentURL)
         }
-    }
-
-    private func findAnnotation(
-        objNum targetObjNum: Int,
-        pages: [PDFPageRecord],
-        writer: PDFIncrementalWriter
-    ) -> (objNum: Int, genNum: Int, dict: [String: PDFObject])? {
-        for page in pages {
-            for entry in writer.pageAnnots(for: page) {
-                if case let .indirectRef(objNum, genNum) = entry, objNum == targetObjNum {
-                    if let dict = writer.currentObject(number: objNum, generation: genNum)?.dictValue {
-                        return (objNum, genNum, dict)
-                    }
-                }
-            }
-        }
-        return nil
     }
 }
