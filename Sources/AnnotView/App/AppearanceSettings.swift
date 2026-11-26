@@ -25,18 +25,19 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class AppearanceSettings: ObservableObject {
-    @Published var appearance: AppAppearance {
+@Observable
+final class AppearanceSettings {
+    var appearance: AppAppearance {
         didSet { defaults.set(appearance.rawValue, forKey: key) }
     }
 
-    @Published var defaultAuthorName: String {
+    var defaultAuthorName: String {
         didSet { defaults.set(defaultAuthorName, forKey: authorKey) }
     }
 
-    private let defaults: UserDefaults
-    private let key: String
-    private let authorKey: String
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let key: String
+    @ObservationIgnored private let authorKey: String
 
     init(
         defaults: UserDefaults = .standard,

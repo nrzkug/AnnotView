@@ -7,7 +7,7 @@ struct ThumbnailSidebar: View {
         case outline = "Outline"
     }
 
-    @EnvironmentObject private var documentManager: PDFDocumentManager
+    @Environment(PDFDocumentManager.self) private var documentManager
     @State private var mode: Mode = .thumbnails
 
     private var hasOutline: Bool {
@@ -41,7 +41,7 @@ struct ThumbnailSidebar: View {
             Divider()
 
             if let document = documentManager.document, mode == .thumbnails {
-                List(selection: $documentManager.selectedPageIndex) {
+                List(selection: Bindable(documentManager).selectedPageIndex) {
                     ForEach(0..<document.pageCount, id: \.self) { pageIndex in
                         PageThumbnailItem(pageIndex: pageIndex)
                     }
@@ -72,7 +72,7 @@ struct ThumbnailSidebar: View {
 
 private struct PageThumbnailItem: View {
     let pageIndex: Int
-    @EnvironmentObject private var documentManager: PDFDocumentManager
+    @Environment(PDFDocumentManager.self) private var documentManager
     @State private var thumbnail: NSImage?
 
     // Fixed-height media box so the row keeps a constant height whether the

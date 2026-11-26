@@ -1,17 +1,17 @@
 import AppKit
-import Combine
+import Observation
 import SwiftUI
 
 private struct AnnotViewDocumentRootView: View {
     let documentManager: PDFDocumentManager
     let chromeState: ReaderChromeState
-    @ObservedObject var appearanceSettings: AppearanceSettings
+    let appearanceSettings: AppearanceSettings
 
     var body: some View {
         ContentView()
-            .environmentObject(documentManager)
-            .environmentObject(chromeState)
-            .environmentObject(documentManager.searchController)
+            .environment(documentManager)
+            .environment(chromeState)
+            .environment(documentManager.searchController)
             .preferredColorScheme(appearanceSettings.appearance.colorScheme)
             .frame(minWidth: 720, minHeight: 500)
     }
@@ -19,7 +19,7 @@ private struct AnnotViewDocumentRootView: View {
 
 @MainActor
 final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate {
-    private var cancellables = Set<AnyCancellable>()
+    private var documentURLTask: Task<Void, Never>?
     private weak var pdfDoc: AnnotPDFDocument?
 
     init(document: AnnotPDFDocument) {
@@ -53,17 +53,17 @@ final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate 
         super.init(window: window)
         window.delegate = self
 
-        document.documentManager.$documentURL
-            .receive(on: RunLoop.main)
-            .sink { [weak self, weak window] url in
-                guard let url else { return }
+        let documentManager = document.documentManager
+        documentURLTask = Task { @MainActor [weak self, weak window] in
+            for await url in Observations({ documentManager.documentURL }) {
+                guard let url else { continue }
                 if self?.pdfDoc?.fileURL != url {
                     self?.pdfDoc?.fileURL = url
                 }
                 window?.title = url.lastPathComponent
                 window?.representedURL = url
             }
-            .store(in: &cancellables)
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -81,6 +81,8 @@ final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate 
     }
 
     func windowWillClose(_ notification: Notification) {
+        documentURLTask?.cancel()
+        documentURLTask = nil
         guard let pdfDoc else { return }
         if AnnotViewApplicationModel.shared.activeDocument === pdfDoc {
             let remaining = NSDocumentController.shared.documents

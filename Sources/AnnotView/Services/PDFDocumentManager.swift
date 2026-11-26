@@ -1,8 +1,10 @@
+import Observation
 import AppKit
 import PDFKit
 
 @MainActor
-final class PDFDocumentManager: ObservableObject {
+@Observable
+final class PDFDocumentManager {
     enum ZoomAction {
         case inwards
         case outwards
@@ -25,36 +27,36 @@ final class PDFDocumentManager: ObservableObject {
         }
     }
 
-    @Published private(set) var document: PDFDocument?
-    @Published private(set) var documentURL: URL?
-    @Published private(set) var annotations: [Annotation] = [] {
+    private(set) var document: PDFDocument?
+    private(set) var documentURL: URL?
+    private(set) var annotations: [Annotation] = [] {
         didSet {
             annotationsByPage = Dictionary(grouping: annotations, by: \.pageIndex)
             annotationsRevision &+= 1
         }
     }
-    @Published private(set) var annotationsRevision = 0
-    @Published private(set) var isLoadingAnnotations = false
-    @Published private(set) var externalFileChangeDetected = false
-    @Published private(set) var focusedAnnotation: Annotation?
-    @Published private(set) var annotationNavigationID = 0
-    @Published private(set) var annotationPresentationRequest: AnnotationPresentationRequest = .sidebarNavigation
-    @Published private(set) var selectedAnnotationID: UUID?
-    @Published private(set) var selectedAnnotationIDs: Set<UUID> = []
-    @Published private(set) var zoomRequestID = 0
-    @Published private(set) var zoomAction: ZoomAction = .fitPage
-    @Published private(set) var recentDocuments: [URL] = []
-    @Published private(set) var outlineItems: [DocumentOutlineItem] = []
-    @Published private(set) var updatingAnnotationIDs: Set<UUID> = []
-    @Published private(set) var isSavingAnnotation = false
-    @Published private(set) var canUndoAnnotationChange = false
-    @Published private(set) var canRedoAnnotationChange = false
-    @Published private(set) var undoAnnotationTitle = "Undo"
-    @Published private(set) var redoAnnotationTitle = "Redo"
-    @Published var selectedPageIndex = 0
-    @Published var errorMessage: String?
-    @Published private(set) var thumbnailRevision = 0
-    @Published private(set) var pageThumbnailRevisions: [Int: Int] = [:]
+    private(set) var annotationsRevision = 0
+    private(set) var isLoadingAnnotations = false
+    private(set) var externalFileChangeDetected = false
+    private(set) var focusedAnnotation: Annotation?
+    private(set) var annotationNavigationID = 0
+    private(set) var annotationPresentationRequest: AnnotationPresentationRequest = .sidebarNavigation
+    private(set) var selectedAnnotationID: UUID?
+    private(set) var selectedAnnotationIDs: Set<UUID> = []
+    private(set) var zoomRequestID = 0
+    private(set) var zoomAction: ZoomAction = .fitPage
+    private(set) var recentDocuments: [URL] = []
+    private(set) var outlineItems: [DocumentOutlineItem] = []
+    private(set) var updatingAnnotationIDs: Set<UUID> = []
+    private(set) var isSavingAnnotation = false
+    private(set) var canUndoAnnotationChange = false
+    private(set) var canRedoAnnotationChange = false
+    private(set) var undoAnnotationTitle = "Undo"
+    private(set) var redoAnnotationTitle = "Redo"
+    var selectedPageIndex = 0
+    var errorMessage: String?
+    private(set) var thumbnailRevision = 0
+    private(set) var pageThumbnailRevisions: [Int: Int] = [:]
 
     let searchController: PDFSearchController
 
@@ -66,13 +68,13 @@ final class PDFDocumentManager: ObservableObject {
     private let recentDocumentStore: any RecentDocumentStoring
     private let documentPicker: any PDFDocumentPicking
     private let documentBuilder: any PDFDocumentBuilding
-    private var annotationLoadID = UUID()
-    private var historyStore = AnnotationHistoryStore()
+    @ObservationIgnored private var annotationLoadID = UUID()
+    @ObservationIgnored private var historyStore = AnnotationHistoryStore()
     private let thumbnailCache = PageThumbnailCache()
     private let fileWatcher = DocumentFileWatcher()
-    private var markedTextTask: Task<Void, Never>?
+    @ObservationIgnored private var markedTextTask: Task<Void, Never>?
     private(set) var annotationsByPage: [Int: [Annotation]] = [:]
-    private var activeMutationTail: Task<Void, Never>?
+    @ObservationIgnored private var activeMutationTail: Task<Void, Never>?
 
     init(
         annotationParser: any AnnotationParsing = SwiftPDFAnnotationParser(),

@@ -1,11 +1,10 @@
 import AppKit
-import Combine
 import SwiftUI
 
 @main
 struct AnnotViewApp: App {
     @NSApplicationDelegateAdaptor(AnnotViewAppDelegate.self) private var appDelegate
-    @ObservedObject private var model = AnnotViewApplicationModel.shared
+    private let model = AnnotViewApplicationModel.shared
 
     var body: some Scene {
         Settings {
@@ -26,7 +25,7 @@ struct AnnotViewApp: App {
 }
 
 private struct AnnotationUndoCommands: Commands {
-    @ObservedObject var documentManager: PDFDocumentManager
+    var documentManager: PDFDocumentManager
 
     var body: some Commands {
         CommandGroup(replacing: .undoRedo) {
@@ -74,12 +73,13 @@ private struct AnnotationUndoCommands: Commands {
 }
 
 @MainActor
-final class AnnotViewApplicationModel: ObservableObject {
+@Observable
+final class AnnotViewApplicationModel {
     static let shared = AnnotViewApplicationModel()
 
-    @Published private(set) var activeDocument: AnnotPDFDocument?
-    @Published var documentManager: PDFDocumentManager
-    @Published var chromeState: ReaderChromeState
+    private(set) var activeDocument: AnnotPDFDocument?
+    var documentManager: PDFDocumentManager
+    var chromeState: ReaderChromeState
     let appearanceSettings = AppearanceSettings()
     let updater = AppUpdater()
 

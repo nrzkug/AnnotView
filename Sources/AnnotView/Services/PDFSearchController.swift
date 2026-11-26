@@ -1,3 +1,4 @@
+import Observation
 import AppKit
 import PDFKit
 
@@ -5,26 +6,27 @@ import PDFKit
 /// Document loading can reset this state without coupling its other concerns
 /// to PDFKit's search-result bookkeeping.
 @MainActor
-final class PDFSearchController: ObservableObject {
-    @Published var query = "" {
+@Observable
+final class PDFSearchController {
+    var query = "" {
         didSet {
             if oldValue != query {
                 hasCompletedSearch = false
             }
         }
     }
-    @Published private(set) var results: [PDFSelection] = []
-    @Published private(set) var currentResultIndex: Int?
-    @Published private(set) var navigationID = 0
-    @Published private(set) var isSearching = false
-    @Published private(set) var hasCompletedSearch = false
-    @Published private(set) var resultsRevision = 0
+    private(set) var results: [PDFSelection] = []
+    private(set) var currentResultIndex: Int?
+    private(set) var navigationID = 0
+    private(set) var isSearching = false
+    private(set) var hasCompletedSearch = false
+    private(set) var resultsRevision = 0
 
-    private weak var activeDocument: PDFDocument?
-    private var activeProxy: SearchDelegateProxy?
-    private var pendingMatches: [PDFSelection] = []
-    private var searchToken = 0
-    private var onFirstMatchPage: (@MainActor (Int) -> Void)?
+    @ObservationIgnored private weak var activeDocument: PDFDocument?
+    @ObservationIgnored private var activeProxy: SearchDelegateProxy?
+    @ObservationIgnored private var pendingMatches: [PDFSelection] = []
+    @ObservationIgnored private var searchToken = 0
+    @ObservationIgnored private var onFirstMatchPage: (@MainActor (Int) -> Void)?
 
     var resultSummary: String {
         if let currentResultIndex {

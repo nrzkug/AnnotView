@@ -2,13 +2,16 @@ import AppKit
 import SwiftUI
 
 struct AnnotationSidebar: View {
-    @EnvironmentObject private var documentManager: PDFDocumentManager
+    @Environment(PDFDocumentManager.self) private var documentManager
     @Binding var statusFilter: Annotation.Status?
     @FocusState private var annotationListIsFocused: Bool
     @State private var hoveringFilter = false
     @State private var filterMenuTarget = AnnotationStatusMenuTarget()
     @State private var filterAnchorView: NSView?
     @State private var cachedSnapshot: SidebarSnapshot?
+    /// Pages whose annotation section the user has folded away. Pages are
+    /// expanded by default so newly loaded documents show every annotation.
+    @State private var collapsedPages: Set<Int> = []
 
     private var snapshot: SidebarSnapshot {
         if let cachedSnapshot,
@@ -52,25 +55,31 @@ struct AnnotationSidebar: View {
                         ScrollViewReader { proxy in
                             List(selection: annotationSelectionBinding(visibleIDs: current.visibleAnnotationIDs)) {
                                 ForEach(current.pageGroups) { pageGroup in
+                                    // Folding is drawn by the header itself: macOS'
+                                    // Section(isExpanded:) only behaves in sidebar-style
+                                    // lists and appends a trailing chevron that clips
+                                    // the count.
                                     Section {
-                                        ForEach(pageGroup.threads) { thread in
-                                            AnnotationListItem(
-                                                annotation: thread.root,
-                                                isListFocused: annotationListIsFocused
-                                            ) {
-                                                annotationListIsFocused = true
-                                            }
-                                            .id(thread.root.id)
-
-                                            ForEach(thread.replies) { reply in
+                                        if !collapsedPages.contains(pageGroup.pageIndex) {
+                                            ForEach(pageGroup.threads) { thread in
                                                 AnnotationListItem(
-                                                    annotation: reply,
-                                                    isReply: true,
+                                                    annotation: thread.root,
                                                     isListFocused: annotationListIsFocused
                                                 ) {
                                                     annotationListIsFocused = true
                                                 }
-                                                .id(reply.id)
+                                                .id(thread.root.id)
+
+                                                ForEach(thread.replies) { reply in
+                                                    AnnotationListItem(
+                                                        annotation: reply,
+                                                        isReply: true,
+                                                        isListFocused: annotationListIsFocused
+                                                    ) {
+                                                        annotationListIsFocused = true
+                                                    }
+                                                    .id(reply.id)
+                                                }
                                             }
                                         }
                                     } header: {
@@ -82,6 +91,19 @@ struct AnnotationSidebar: View {
                             .onChange(of: documentManager.selectedAnnotationID) { _, selectedID in
                                 guard let selectedID,
                                       current.visibleAnnotationIDs.contains(selectedID) else { return }
+                                // Selecting from the page (or keyboard) must reveal
+                                // the row even if its page section is folded; the
+                                // row only exists after the expansion is applied.
+                                if let pageIndex = current.pageIndex(of: selectedID),
+                                   collapsedPages.contains(pageIndex) {
+                                    collapsedPages.remove(pageIndex)
+                                    DispatchQueue.main.async {
+                                        withAnimation(.easeInOut(duration: 0.15)) {
+                                            proxy.scrollTo(selectedID, anchor: .center)
+                                        }
+                                    }
+                                    return
+                                }
                                 withAnimation(.easeInOut(duration: 0.15)) {
                                     proxy.scrollTo(selectedID, anchor: .center)
                                 }
@@ -94,11 +116,21 @@ struct AnnotationSidebar: View {
         .onAppear { refreshSnapshot() }
         .onChange(of: documentManager.annotationsRevision) { refreshSnapshot() }
         .onChange(of: statusFilter) { refreshSnapshot() }
+        .onChange(of: documentManager.documentURL) { collapsedPages.removeAll() }
         .onChange(of: current.visibleAnnotationIDs) { _, ids in
             documentManager.retainSelectedAnnotations(ids)
         }
     }
 
+    private func togglePage(_ pageIndex: Int) {
+        withAnimation(.snappy(duration: 0.2)) {
+            if collapsedPages.contains(pageIndex) {
+                collapsedPages.remove(pageIndex)
+            } else {
+                collapsedPages.insert(pageIndex)
+            }
+        }
+    }
 
     private func refreshSnapshot() {
         let next = SidebarSnapshot.build(
@@ -230,17 +262,13 @@ struct AnnotationSidebar: View {
     }
 
     private func pageHeader(for pageGroup: AnnotationPageGroup) -> some View {
-        HStack(spacing: 6) {
-            Text("Page \(pageGroup.pageIndex + 1)")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            Text("\(pageGroup.threads.reduce(0) { $0 + 1 + $1.replies.count })")
-                .font(.system(size: 11))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
+        PageSectionHeader(
+            pageIndex: pageGroup.pageIndex,
+            count: pageGroup.threads.reduce(0) { $0 + 1 + $1.replies.count },
+            isExpanded: !collapsedPages.contains(pageGroup.pageIndex)
+        ) {
+            togglePage(pageGroup.pageIndex)
         }
-        .padding(.trailing, 14)
     }
 
     private var filterTitle: String {
@@ -275,6 +303,17 @@ private struct SidebarSnapshot: Equatable {
     let totalCount: Int
     let pendingCount: Int
     let filteredCount: Int
+
+    /// Page of a visible annotation (root or reply); replies share their
+    /// thread's page section.
+    func pageIndex(of annotationID: UUID) -> Int? {
+        for thread in threads {
+            if thread.root.id == annotationID || thread.replies.contains(where: { $0.id == annotationID }) {
+                return thread.root.pageIndex
+            }
+        }
+        return nil
+    }
 
     static func build(
         annotations: [Annotation],
@@ -326,6 +365,51 @@ private struct SidebarSnapshot: Equatable {
     }
 }
 
+/// Page section header. The whole row toggles folding; the disclosure
+/// chevron sits right after the title and only appears while hovering,
+/// like Finder's sidebar section headers.
+private struct PageSectionHeader: View {
+    let pageIndex: Int
+    let count: Int
+    let isExpanded: Bool
+    let onToggle: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 4) {
+                Text("Page \(pageIndex + 1)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .opacity(isHovering ? 1 : 0)
+                    .accessibilityHidden(true)
+                Spacer(minLength: 8)
+                Text("\(count)")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 14)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+        .accessibilityLabel("Page \(pageIndex + 1), \(count) annotations")
+        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+        .accessibilityHint(isExpanded ? "Collapse this page" : "Expand this page")
+        .help(isExpanded ? "Collapse page" : "Expand page")
+    }
+}
+
 private struct AnnotationPageGroup: Identifiable, Equatable {
     var id: Int { pageIndex }
     let pageIndex: Int
@@ -333,7 +417,7 @@ private struct AnnotationPageGroup: Identifiable, Equatable {
 }
 
 private struct AnnotationListItem: View {
-    @EnvironmentObject private var documentManager: PDFDocumentManager
+    @Environment(PDFDocumentManager.self) private var documentManager
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.controlActiveState) private var controlActiveState
     @State private var hoveringStatus = false

@@ -2,11 +2,11 @@ import AppKit
 import SwiftUI
 
 struct ReaderCommands: Commands {
-    @ObservedObject var documentManager: PDFDocumentManager
-    @ObservedObject var chromeState: ReaderChromeState
-    @ObservedObject var searchController: PDFSearchController
-    @ObservedObject var updater: AppUpdater
-    @ObservedObject var appearanceSettings: AppearanceSettings
+    var documentManager: PDFDocumentManager
+    @Bindable var chromeState: ReaderChromeState
+    var searchController: PDFSearchController
+    var updater: AppUpdater
+    var appearanceSettings: AppearanceSettings
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {

@@ -1,3 +1,4 @@
+import Observation
 import Foundation
 
 /// Remembers the color last used for each annotation kind, like Acrobat's
@@ -5,11 +6,12 @@ import Foundation
 /// actually produces in the user's documents (e.g. purple-blue sticky notes,
 /// purple Insert-Text carets), then adopt whatever color the user last picked.
 @MainActor
-final class AnnotationColorMemory: ObservableObject {
+@Observable
+final class AnnotationColorMemory {
     static let shared = AnnotationColorMemory()
 
-    @Published private(set) var revision = 0
-    private let defaults: UserDefaults
+    private(set) var revision = 0
+    @ObservationIgnored private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults

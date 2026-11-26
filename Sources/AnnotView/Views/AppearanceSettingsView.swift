@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 
 struct AppearanceSettingsView: View {
-    @ObservedObject var settings: AppearanceSettings
+    @Bindable var settings: AppearanceSettings
 
     private var systemAuthorName: String {
         let fullName = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)

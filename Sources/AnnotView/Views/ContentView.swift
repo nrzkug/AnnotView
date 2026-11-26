@@ -3,25 +3,26 @@ import PDFKit
 import UniformTypeIdentifiers
 
 @MainActor
-final class ReaderChromeState: ObservableObject {
-    @Published var thumbnailSidebarIsPresented: Bool {
+@Observable
+final class ReaderChromeState {
+    var thumbnailSidebarIsPresented: Bool {
         didSet { defaults.set(thumbnailSidebarIsPresented, forKey: Keys.sidebarVisible) }
     }
-    @Published var inspectorIsPresented: Bool {
+    var inspectorIsPresented: Bool {
         didSet { defaults.set(inspectorIsPresented, forKey: Keys.inspectorVisible) }
     }
-    @Published var searchIsPresented = false
-    @Published var searchFocusRequestID = 0
-    @Published var annotationTool: AnnotationTool = .selection
+    var searchIsPresented = false
+    var searchFocusRequestID = 0
+    var annotationTool: AnnotationTool = .selection
 
     func presentSearch() {
         searchIsPresented = true
         searchFocusRequestID &+= 1
     }
-    @Published var hasMarkupSelection = false
-    @Published var titleBarHeight: CGFloat = 52
+    var hasMarkupSelection = false
+    var titleBarHeight: CGFloat = 52
 
-    private let defaults: UserDefaults
+    @ObservationIgnored private let defaults: UserDefaults
 
     private enum Keys {
         static let sidebarVisible = "readerSidebarVisible"
@@ -41,12 +42,13 @@ final class ReaderChromeState: ObservableObject {
 
 /// Native macOS document layout: a source sidebar, PDF workspace, and inspector.
 struct ContentView: View {
-    @EnvironmentObject private var documentManager: PDFDocumentManager
-    @EnvironmentObject private var chromeState: ReaderChromeState
-    @EnvironmentObject private var searchController: PDFSearchController
-    @ObservedObject private var colorMemory = AnnotationColorMemory.shared
+    @Environment(PDFDocumentManager.self) private var documentManager
+    @Environment(ReaderChromeState.self) private var chromeState
+    @Environment(PDFSearchController.self) private var searchController
+    private let colorMemory = AnnotationColorMemory.shared
 
     var body: some View {
+        @Bindable var chromeState = chromeState
         ReaderContentSplitView(
             isSidebarVisible: $chromeState.thumbnailSidebarIsPresented,
             isInspectorVisible: $chromeState.inspectorIsPresented,
@@ -55,17 +57,17 @@ struct ContentView: View {
             colorRevision: colorMemory.revision
         ) {
             SidebarPaneView()
-                .environmentObject(documentManager)
-                .environmentObject(chromeState)
+                .environment(documentManager)
+                .environment(chromeState)
         } main: {
             MainReaderPaneView()
-                .environmentObject(documentManager)
-                .environmentObject(chromeState)
-                .environmentObject(searchController)
+                .environment(documentManager)
+                .environment(chromeState)
+                .environment(searchController)
         } inspector: {
             InspectorPaneView()
-                .environmentObject(documentManager)
-                .environmentObject(chromeState)
+                .environment(documentManager)
+                .environment(chromeState)
         } tools: {
             AnnotationToolControlView(chromeState: chromeState)
         }
@@ -105,7 +107,7 @@ struct ContentView: View {
 }
 
 private struct SidebarPaneView: View {
-    @EnvironmentObject private var chromeState: ReaderChromeState
+    @Environment(ReaderChromeState.self) private var chromeState
 
     var body: some View {
         ThumbnailSidebar()
@@ -115,7 +117,7 @@ private struct SidebarPaneView: View {
 }
 
 private struct InspectorPaneView: View {
-    @EnvironmentObject private var chromeState: ReaderChromeState
+    @Environment(ReaderChromeState.self) private var chromeState
     @State private var annotationStatusFilter: Annotation.Status?
 
     var body: some View {
@@ -126,9 +128,9 @@ private struct InspectorPaneView: View {
 }
 
 private struct MainReaderPaneView: View {
-    @EnvironmentObject private var documentManager: PDFDocumentManager
-    @EnvironmentObject private var chromeState: ReaderChromeState
-    @EnvironmentObject private var searchController: PDFSearchController
+    @Environment(PDFDocumentManager.self) private var documentManager
+    @Environment(ReaderChromeState.self) private var chromeState
+    @Environment(PDFSearchController.self) private var searchController
     @FocusState private var searchFieldIsFocused: Bool
     @State private var searchEscapeMonitor: Any?
 
@@ -208,7 +210,7 @@ private struct MainReaderPaneView: View {
                     ) else { return false }
                     return await documentManager.deleteAnnotation(annotation)
                 },
-                selectedPageIndex: $documentManager.selectedPageIndex
+                selectedPageIndex: Bindable(documentManager).selectedPageIndex
             )
             .background(Color(nsColor: .underPageBackgroundColor))
             .overlay(alignment: .top) {
@@ -224,14 +226,18 @@ private struct MainReaderPaneView: View {
                 .allowsHitTesting(false)
             }
             .overlay(alignment: .bottom) {
-                VStack(spacing: 8) {
-                    if documentManager.externalFileChangeDetected {
-                        externalFileChangeBanner
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    if chromeState.searchIsPresented {
-                        searchBar
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                // A shared container lets the stacked glass capsules sample
+                // one another and blend as they appear and disappear.
+                GlassEffectContainer(spacing: 8) {
+                    VStack(spacing: 8) {
+                        if documentManager.externalFileChangeDetected {
+                            externalFileChangeBanner
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        if chromeState.searchIsPresented {
+                            searchBar
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -263,7 +269,7 @@ private struct MainReaderPaneView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                TextField("Search PDF", text: $searchController.query)
+                TextField("Search PDF", text: Bindable(searchController).query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .focused($searchFieldIsFocused)
@@ -360,12 +366,7 @@ private struct MainReaderPaneView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 36)
-        .background(.regularMaterial, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+        .glassEffect(.regular, in: Capsule())
         .fixedSize()
         .onAppear {
             installSearchEscapeMonitor()
@@ -448,12 +449,7 @@ private struct MainReaderPaneView: View {
         .padding(.leading, 12)
         .padding(.trailing, 8)
         .frame(height: 34)
-        .background(.regularMaterial, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+        .glassEffect(.regular, in: Capsule())
         .fixedSize()
     }
 }
@@ -559,7 +555,7 @@ extension AnnotationTool {
 }
 
 private struct AnnotationToolControlView: View {
-    @ObservedObject var chromeState: ReaderChromeState
+    @Bindable var chromeState: ReaderChromeState
 
     var body: some View {
         Group {

@@ -1,12 +1,15 @@
+import Observation
 import Combine
 import Foundation
 import Sparkle
 
 @MainActor
-final class AppUpdater: ObservableObject {
-    @Published private(set) var canCheckForUpdates = false
-    private let controller: SPUStandardUpdaterController?
-    private var started = false
+@Observable
+final class AppUpdater {
+    private(set) var canCheckForUpdates = false
+    @ObservationIgnored private let controller: SPUStandardUpdaterController?
+    @ObservationIgnored private var started = false
+    @ObservationIgnored private var canCheckObservation: AnyCancellable?
 
     var diagnosticStatus: String {
         controller == nil ? "Unavailable (requires a configured app bundle)"
@@ -25,8 +28,14 @@ final class AppUpdater: ObservableObject {
             startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil
         )
         self.controller = controller
-        controller.updater.publisher(for: \.canCheckForUpdates)
-            .assign(to: &$canCheckForUpdates)
+        // Sparkle publishes KVO changes on the main thread.
+        canCheckObservation = controller.updater.publisher(for: \.canCheckForUpdates)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] canCheck in
+                MainActor.assumeIsolated {
+                    self?.canCheckForUpdates = canCheck
+                }
+            }
     }
 
     static func isConfigured(bundleURL: URL, feedURL: String?) -> Bool {

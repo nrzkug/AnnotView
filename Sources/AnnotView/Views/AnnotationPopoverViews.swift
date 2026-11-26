@@ -19,15 +19,16 @@ struct AnnotationPreviewConfiguration {
 }
 
 @MainActor
-final class AnnotationPreviewModel: ObservableObject {
+@Observable
+final class AnnotationPreviewModel {
     struct PendingEdit {
         let annotation: Annotation
         let contents: String
         let onSave: @MainActor (String) async -> Bool
     }
 
-    @Published var configuration: AnnotationPreviewConfiguration
-    private(set) var pendingEdit: PendingEdit?
+    var configuration: AnnotationPreviewConfiguration
+    @ObservationIgnored private(set) var pendingEdit: PendingEdit?
 
     init(configuration: AnnotationPreviewConfiguration) {
         self.configuration = configuration
@@ -48,7 +49,7 @@ final class AnnotationPreviewModel: ObservableObject {
 /// never closes the window and reopens it elsewhere; the card melts into the
 /// next one while the popover itself just repositions.
 struct AnnotationPreviewSwapView: View {
-    @ObservedObject var model: AnnotationPreviewModel
+    var model: AnnotationPreviewModel
 
     var body: some View {
         ZStack(alignment: .topLeading) {
