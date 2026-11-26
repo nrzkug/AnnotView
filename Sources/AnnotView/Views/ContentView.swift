@@ -11,7 +11,13 @@ final class ReaderChromeState: ObservableObject {
         didSet { defaults.set(inspectorIsPresented, forKey: Keys.inspectorVisible) }
     }
     @Published var searchIsPresented = false
+    @Published var searchFocusRequestID = 0
     @Published var annotationTool: AnnotationTool = .selection
+
+    func presentSearch() {
+        searchIsPresented = true
+        searchFocusRequestID &+= 1
+    }
     @Published var hasMarkupSelection = false
     @Published var titleBarHeight: CGFloat = 52
 
@@ -124,6 +130,7 @@ private struct MainReaderPaneView: View {
     @EnvironmentObject private var chromeState: ReaderChromeState
     @EnvironmentObject private var searchController: PDFSearchController
     @FocusState private var searchFieldIsFocused: Bool
+    @State private var searchEscapeMonitor: Any?
 
     var body: some View {
         reader
@@ -135,9 +142,16 @@ private struct MainReaderPaneView: View {
                 }
             }
             .onChange(of: chromeState.searchIsPresented) { _, isPresented in
-                searchFieldIsFocused = isPresented
-                if !isPresented {
+                if isPresented {
+                    focusSearchField()
+                } else {
+                    searchFieldIsFocused = false
                     searchController.query = ""
+                }
+            }
+            .onChange(of: chromeState.searchFocusRequestID) { _, _ in
+                if chromeState.searchIsPresented {
+                    focusSearchField()
                 }
             }
     }
@@ -260,6 +274,10 @@ private struct MainReaderPaneView: View {
                             documentManager.performSearchAsync()
                         }
                     }
+                    .onKeyPress(.escape) {
+                        chromeState.searchIsPresented = false
+                        return .handled
+                    }
                     .onExitCommand {
                         chromeState.searchIsPresented = false
                     }
@@ -268,16 +286,17 @@ private struct MainReaderPaneView: View {
                     ProgressView()
                         .controlSize(.mini)
                 } else if !searchController.query.isEmpty {
-                    Button {
+                    FloatingBarIconButton(
+                        systemImage: "xmark.circle.fill",
+                        iconSize: 12,
+                        iconWeight: .regular,
+                        buttonSize: 20,
+                        foreground: .secondary,
+                        accessibilityLabel: "Clear search",
+                        help: "Clear search"
+                    ) {
                         searchController.query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear search")
-                    .help("Clear search")
                 }
             }
             .padding(.leading, 4)
@@ -296,50 +315,48 @@ private struct MainReaderPaneView: View {
                 .frame(height: 14)
 
             HStack(spacing: 2) {
-                Button {
+                FloatingBarIconButton(
+                    systemImage: "chevron.up",
+                    iconSize: 11,
+                    iconWeight: .medium,
+                    buttonSize: 24,
+                    foreground: .primary,
+                    isDisabled: searchController.results.isEmpty,
+                    accessibilityLabel: "Previous Result",
+                    help: "Previous Result (⇧⌘G)"
+                ) {
                     documentManager.selectPreviousSearchResult()
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 11, weight: .medium))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .disabled(searchController.results.isEmpty)
-                .opacity(searchController.results.isEmpty ? 0.35 : 1)
-                .accessibilityLabel("Previous Result")
-                .help("Previous Result (⇧⌘G)")
 
-                Button {
+                FloatingBarIconButton(
+                    systemImage: "chevron.down",
+                    iconSize: 11,
+                    iconWeight: .medium,
+                    buttonSize: 24,
+                    foreground: .primary,
+                    isDisabled: searchController.results.isEmpty,
+                    accessibilityLabel: "Next Result",
+                    help: "Next Result (⌘G)"
+                ) {
                     documentManager.selectNextSearchResult()
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .medium))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .disabled(searchController.results.isEmpty)
-                .opacity(searchController.results.isEmpty ? 0.35 : 1)
-                .accessibilityLabel("Next Result")
-                .help("Next Result (⌘G)")
             }
 
             Divider()
                 .frame(height: 14)
 
-            Button {
+            FloatingBarIconButton(
+                systemImage: "xmark",
+                iconSize: 10.5,
+                iconWeight: .semibold,
+                buttonSize: 24,
+                foreground: .secondary,
+                accessibilityLabel: "Close Search",
+                help: "Close Search (Esc)"
+            ) {
                 chromeState.searchIsPresented = false
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close Search")
-            .help("Close Search (Esc)")
+            .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 10)
         .frame(height: 36)
@@ -350,12 +367,55 @@ private struct MainReaderPaneView: View {
         }
         .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
         .fixedSize()
+        .onAppear {
+            installSearchEscapeMonitor()
+            focusSearchField()
+        }
+        .onDisappear {
+            removeSearchEscapeMonitor()
+        }
         .task(id: searchController.query) {
             let trimmed = searchController.query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
             documentManager.performSearchAsync()
+        }
+    }
+
+    private func focusSearchField() {
+        searchFieldIsFocused = false
+        DispatchQueue.main.async {
+            guard chromeState.searchIsPresented else { return }
+            searchFieldIsFocused = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard chromeState.searchIsPresented, !searchFieldIsFocused else { return }
+                searchFieldIsFocused = true
+            }
+        }
+    }
+
+    private func installSearchEscapeMonitor() {
+        removeSearchEscapeMonitor()
+        searchEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [chromeState] event in
+            guard event.keyCode == 53,
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
+                  chromeState.searchIsPresented,
+                  event.window === NSApp.mainWindow,
+                  event.window?.attachedSheet == nil else {
+                return event
+            }
+            Task { @MainActor in
+                chromeState.searchIsPresented = false
+            }
+            return nil
+        }
+    }
+
+    private func removeSearchEscapeMonitor() {
+        if let monitor = searchEscapeMonitor {
+            NSEvent.removeMonitor(monitor)
+            searchEscapeMonitor = nil
         }
     }
 
@@ -373,18 +433,17 @@ private struct MainReaderPaneView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            Button {
+            FloatingBarIconButton(
+                systemImage: "xmark",
+                iconSize: 10,
+                iconWeight: .semibold,
+                buttonSize: 22,
+                foreground: .secondary,
+                accessibilityLabel: "Dismiss",
+                help: "Dismiss"
+            ) {
                 documentManager.dismissExternalFileChange()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 20, height: 20)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss")
-            .help("Dismiss")
         }
         .padding(.leading, 12)
         .padding(.trailing, 8)
@@ -396,6 +455,44 @@ private struct MainReaderPaneView: View {
         }
         .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
         .fixedSize()
+    }
+}
+
+private struct FloatingBarIconButton: View {
+    let systemImage: String
+    let iconSize: CGFloat
+    let iconWeight: Font.Weight
+    let buttonSize: CGFloat
+    let foreground: Color
+    var isDisabled = false
+    let accessibilityLabel: String
+    let help: String
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: iconSize, weight: iconWeight))
+                .foregroundStyle(isHovering && !isDisabled ? Color.primary : foreground)
+                .frame(width: buttonSize, height: buttonSize)
+                .background(
+                    Circle()
+                        .fill(Color.primary.opacity(isHovering && !isDisabled ? 0.1 : 0))
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.35 : 1)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+        .accessibilityLabel(accessibilityLabel)
+        .help(help)
     }
 }
 

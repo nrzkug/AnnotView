@@ -659,6 +659,38 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         completion()
     }
 
+    /// Scrolls the PDF so the active search match is centered in the viewport
+    /// and triggers PDFKit's native animated find-selection highlight.
+    func focus(searchSelection: PDFSelection) {
+        if let page = searchSelection.pages.first {
+            let bounds = searchSelection.bounds(for: page)
+            go(to: page)
+            layoutDocumentView()
+            layoutSubtreeIfNeeded()
+            if let documentView, bounds.width > 0 || bounds.height > 0 {
+                let pageCenter = CGPoint(x: bounds.midX, y: bounds.midY)
+                let pointInPDFView = convert(pageCenter, from: page)
+                let pointInDocument = documentView.convert(pointInPDFView, from: self)
+                let visibleSize = documentView.visibleRect.size
+                let maximumX = max(0, documentView.bounds.width - visibleSize.width)
+                let maximumY = max(0, documentView.bounds.height - visibleSize.height)
+                let targetOrigin = CGPoint(
+                    x: min(max(0, pointInDocument.x - visibleSize.width / 2), maximumX),
+                    y: min(max(0, pointInDocument.y - visibleSize.height / 2), maximumY)
+                )
+                documentView.scroll(targetOrigin)
+                if let scrollView = documentView.enclosingScrollView {
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            } else {
+                go(to: searchSelection)
+            }
+        } else {
+            go(to: searchSelection)
+        }
+        setCurrentSelection(searchSelection, animate: true)
+    }
+
     func cancelPendingHoverPresentation() {
         interactionController.cancelPendingHoverPresentation()
     }

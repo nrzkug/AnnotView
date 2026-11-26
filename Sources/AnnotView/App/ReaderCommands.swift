@@ -64,7 +64,7 @@ struct ReaderCommands: Commands {
         }
 
         CommandMenu("Navigate") {
-            Button("Find…") { chromeState.searchIsPresented = true }
+            Button("Find…") { chromeState.presentSearch() }
                 .keyboardShortcut("f", modifiers: .command)
                 .disabled(documentManager.document == nil)
             Button("Find Next") { documentManager.selectNextSearchResult() }

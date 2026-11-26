@@ -68,20 +68,31 @@ struct PDFKitPageView: NSViewRepresentable {
         if insetChanged || documentChanged {
             view.applyReaderContentInsets()
         }
-        if view.lastSearchResultsRevision != searchResultsRevision {
+        let searchResultsChanged = view.lastSearchResultsRevision != searchResultsRevision
+        let searchNavigationChanged = view.lastSearchNavigationID != searchNavigationID
+        if searchResultsChanged || searchNavigationChanged {
             view.lastSearchResultsRevision = searchResultsRevision
-            view.highlightedSelections = searchResults
+            for (index, selection) in searchResults.enumerated() {
+                selection.color = index == currentSearchResultIndex
+                    ? NSColor.systemOrange.withAlphaComponent(0.65)
+                    : NSColor.systemYellow.withAlphaComponent(0.35)
+            }
+            view.highlightedSelections = searchResults.isEmpty ? nil : searchResults
         }
         view.selectedAnnotationID = selectedAnnotationID
         view.onSelectAnnotationRequest = onSelectAnnotationRequest
         view.onDeselectAnnotationRequest = onDeselectAnnotationRequest
         configureAnnotationInteraction(on: view)
 
-        if view.lastSearchNavigationID != searchNavigationID {
+        var handledSearchNavigation = false
+        if searchNavigationChanged {
             view.lastSearchNavigationID = searchNavigationID
             if let currentSearchResultIndex,
                searchResults.indices.contains(currentSearchResultIndex) {
-                view.go(to: searchResults[currentSearchResultIndex])
+                handledSearchNavigation = true
+                view.focus(searchSelection: searchResults[currentSearchResultIndex])
+            } else if searchResults.isEmpty {
+                view.clearSelection()
             }
         }
 
@@ -119,6 +130,7 @@ struct PDFKitPageView: NSViewRepresentable {
         }
 
         if !handledAnnotationNavigation,
+           !handledSearchNavigation,
            let currentPage = view.currentPage,
            document.validPageIndex(for: currentPage) != selectedPageIndex,
            let targetPage = document.page(at: selectedPageIndex) {
