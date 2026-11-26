@@ -6,7 +6,7 @@
 #
 # Sources of truth:
 #   - Swift sources        Sources/AnnotView
-#   - App shell assets     AppBundle/Info.plist, AppBundle/AnnotView.icns
+#   - App shell assets     AppBundle/Info.plist, AppBundle/AnnotView.icon (or AnnotView.icns)
 set -euo pipefail
 
 APP_NAME="AnnotView"
@@ -36,7 +36,22 @@ mkdir -p "$STAGING/Contents/MacOS" "$STAGING/Contents/Resources" "$STAGING/Conte
 cp "$BIN_DIR/$APP_NAME" "$STAGING/Contents/MacOS/$APP_NAME"
 cp -R "$BIN_DIR/AnnotView_AnnotView.bundle" "$STAGING/Contents/Resources/"
 cp "AppBundle/Info.plist" "$STAGING/Contents/Info.plist"
-if [[ -f "AppBundle/$APP_NAME.icns" ]]; then
+if [[ -d "AppBundle/$APP_NAME.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  echo "==> Compiling AppBundle/$APP_NAME.icon"
+  xcrun actool "AppBundle/$APP_NAME.icon" \
+    --compile "$STAGING/Contents/Resources" \
+    --output-format human-readable-text \
+    --notices --warnings --errors \
+    --output-partial-info-plist "$STAGING/Contents/Resources/.icon-partial.plist" \
+    --app-icon "$APP_NAME" \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 26.0 \
+    --platform macosx
+  rm -f "$STAGING/Contents/Resources/.icon-partial.plist"
+elif [[ -f "AppBundle/$APP_NAME.icns" ]]; then
   cp "AppBundle/$APP_NAME.icns" "$STAGING/Contents/Resources/$APP_NAME.icns"
 else
   cp "AppBundle/AppIcon.png" "$STAGING/Contents/Resources/$APP_NAME.png"

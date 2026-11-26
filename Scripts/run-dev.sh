@@ -72,7 +72,22 @@ if [[ "$BUILD" -eq 1 ]]; then
   cp "$BIN_DIR/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
   cp -R "$BIN_DIR/AnnotView_AnnotView.bundle" "$APP/Contents/Resources/"
   cp "$ROOT/AppBundle/Info.plist" "$APP/Contents/Info.plist"
-  if [[ -f "$ROOT/AppBundle/$APP_NAME.icns" ]]; then
+  if [[ -d "$ROOT/AppBundle/$APP_NAME.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+    echo "==> Compiling AppBundle/$APP_NAME.icon"
+    xcrun actool "$ROOT/AppBundle/$APP_NAME.icon" \
+      --compile "$APP/Contents/Resources" \
+      --output-format human-readable-text \
+      --notices --warnings --errors \
+      --output-partial-info-plist "$APP/Contents/Resources/.icon-partial.plist" \
+      --app-icon "$APP_NAME" \
+      --include-all-app-icons \
+      --enable-on-demand-resources NO \
+      --development-region en \
+      --target-device mac \
+      --minimum-deployment-target 26.0 \
+      --platform macosx
+    rm -f "$APP/Contents/Resources/.icon-partial.plist"
+  elif [[ -f "$ROOT/AppBundle/$APP_NAME.icns" ]]; then
     cp "$ROOT/AppBundle/$APP_NAME.icns" "$APP/Contents/Resources/$APP_NAME.icns"
   else
     cp "$ROOT/AppBundle/AppIcon.png" "$APP/Contents/Resources/$APP_NAME.png"
