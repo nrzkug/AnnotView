@@ -129,6 +129,7 @@ struct ThumbnailSidebar: View {
                         .transition(.opacity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(
                 ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
                 value: mode
@@ -138,6 +139,7 @@ struct ThumbnailSidebar: View {
                 value: documentManager.document != nil
             )
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .listStyle(.sidebar)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width.rounded()
