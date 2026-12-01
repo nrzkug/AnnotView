@@ -245,7 +245,8 @@ private struct MainReaderPaneView: View {
                         ) else { return false }
                         return await documentManager.deleteAnnotation(annotation)
                     },
-                    selectedPageIndex: Bindable(documentManager).selectedPageIndex
+                    selectedPageIndex: Bindable(documentManager).selectedPageIndex,
+                    pageNavigationID: documentManager.pageNavigationID
                 )
                 .background(Color(nsColor: .underPageBackgroundColor))
                 .overlay(alignment: .top) {

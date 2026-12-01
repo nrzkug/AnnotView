@@ -69,7 +69,12 @@ struct ThumbnailSidebar: View {
                 if let document = documentManager.document, mode == .thumbnails {
                     let pendingByPage = documentManager.pendingCountByPage
                     ScrollViewReader { proxy in
-                        List(selection: Bindable(documentManager).selectedPageIndex) {
+                        List(
+                            selection: Binding(
+                                get: { documentManager.selectedPageIndex },
+                                set: { documentManager.navigateToPage($0) }
+                            )
+                        ) {
                             ForEach(0..<document.pageCount, id: \.self) { pageIndex in
                                 PageThumbnailItem(
                                     pageIndex: pageIndex,
@@ -77,6 +82,11 @@ struct ThumbnailSidebar: View {
                                     mediaHeight: thumbnailMediaHeight(for: document, pageIndex: pageIndex)
                                 )
                                 .id(pageIndex)
+                                .onTapGesture {
+                                    if documentManager.selectedPageIndex == pageIndex {
+                                        documentManager.navigateToPage(pageIndex)
+                                    }
+                                }
                             }
                         }
                         .onAppear {
@@ -93,7 +103,7 @@ struct ThumbnailSidebar: View {
                     List(documentManager.outlineItems, children: \.childItems) { item in
                         Button {
                             if let pageIndex = item.pageIndex {
-                                documentManager.selectedPageIndex = pageIndex
+                                documentManager.navigateToPage(pageIndex)
                             }
                         } label: {
                             Text(item.title)

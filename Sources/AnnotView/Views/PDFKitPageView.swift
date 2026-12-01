@@ -152,14 +152,15 @@ struct PDFKitPageView: NSViewRepresentable {
             view.lastPageNavigationID = pageNavigationID
         }
 
+        let userChangedSelectedPage = context.coordinator.lastObservedPageIndex != selectedPageIndex
         if !handledAnnotationNavigation,
            !handledSearchNavigation,
-           (explicitPageNavigation || !view.isViewportGlideActive),
+           (explicitPageNavigation || userChangedSelectedPage || !view.isViewportGlideActive),
            let targetPage = document.page(at: selectedPageIndex) {
             let currentPageIndex = view.currentPage.flatMap(document.validPageIndex(for:))
             let needsJump = explicitPageNavigation
+                || userChangedSelectedPage
                 || currentPageIndex != selectedPageIndex
-                || context.coordinator.lastObservedPageIndex != selectedPageIndex
             if needsJump {
                 context.coordinator.beginProgrammaticPageNavigation(to: selectedPageIndex)
                 if documentChanged {

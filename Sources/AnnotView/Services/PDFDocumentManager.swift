@@ -59,6 +59,7 @@ final class PDFDocumentManager {
     private(set) var undoAnnotationTitle = "Undo"
     private(set) var redoAnnotationTitle = "Redo"
     var selectedPageIndex = 0
+    var pageNavigationID = 0
     var errorMessage: String?
     private(set) var thumbnailRevision = 0
     private(set) var pageThumbnailRevisions: [Int: Int] = [:]
@@ -295,6 +296,12 @@ final class PDFDocumentManager {
             selectedAnnotationIDs = [annotation.id]
         }
         annotationNavigationID += 1
+    }
+
+    func navigateToPage(_ pageIndex: Int) {
+        guard let document, pageIndex >= 0, pageIndex < document.pageCount else { return }
+        selectedPageIndex = pageIndex
+        pageNavigationID &+= 1
     }
 
     func selectAnnotation(_ id: UUID?) {
