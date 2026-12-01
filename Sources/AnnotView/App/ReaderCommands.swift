@@ -47,14 +47,12 @@ struct ReaderCommands: Commands {
         CommandGroup(after: .toolbar) {
             Divider()
             Button(chromeState.thumbnailSidebarIsPresented ? "Hide Sidebar" : "Show Sidebar") {
-                chromeState.thumbnailSidebarIsPresented.toggle()
+                Self.toggleSidebar(in: chromeState)
             }
             .keyboardShortcut("s", modifiers: [.control, .command])
 
             Button(chromeState.inspectorIsPresented ? "Hide Annotations" : "Show Annotations") {
-                withAnimation {
-                    chromeState.inspectorIsPresented.toggle()
-                }
+                Self.toggleInspector(in: chromeState)
             }
             .keyboardShortcut("i", modifiers: [.option, .command])
 
@@ -176,6 +174,26 @@ struct ReaderCommands: Commands {
             && !selectedDeletableAnnotations.isEmpty
             && !documentManager.isSavingAnnotation
             && documentManager.updatingAnnotationIDs.isEmpty
+    }
+
+    @MainActor
+    static func toggleSidebar(
+        in chromeState: ReaderChromeState,
+        reduceMotion: Bool = ReaderMotion.systemReduceMotion
+    ) {
+        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
+            chromeState.thumbnailSidebarIsPresented.toggle()
+        }
+    }
+
+    @MainActor
+    static func toggleInspector(
+        in chromeState: ReaderChromeState,
+        reduceMotion: Bool = ReaderMotion.systemReduceMotion
+    ) {
+        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
+            chromeState.inspectorIsPresented.toggle()
+        }
     }
 
     @MainActor
