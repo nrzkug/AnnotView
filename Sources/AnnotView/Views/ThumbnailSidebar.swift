@@ -10,9 +10,28 @@ struct ThumbnailSidebar: View {
     @Environment(PDFDocumentManager.self) private var documentManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mode: Mode = .thumbnails
+    @State private var sidebarWidth: CGFloat = 220
 
     private var hasOutline: Bool {
         !documentManager.outlineItems.isEmpty
+    }
+
+    private func thumbnailMediaHeight(for document: PDFDocument, pageIndex: Int) -> CGFloat {
+        // Reserve sidebar list insets + row padding so thumbnails scale smoothly
+        // with the left sidebar width (180–360pt) while keeping placeholder and
+        // loaded image at the exact same height.
+        let availableWidth = max(112, sidebarWidth - 48)
+        let aspectRatio: CGFloat
+        if let page = document.page(at: pageIndex) {
+            let bounds = page.bounds(for: .cropBox)
+            let isQuarterTurn = page.rotation % 180 != 0
+            let w = isQuarterTurn ? bounds.height : bounds.width
+            let h = isQuarterTurn ? bounds.width : bounds.height
+            aspectRatio = (w > 0 && h > 0) ? min(max(w / h, 0.55), 1.6) : 0.77
+        } else {
+            aspectRatio = 0.77
+        }
+        return min(340, max(108, (availableWidth / aspectRatio).rounded()))
     }
 
     var body: some View {
@@ -54,7 +73,8 @@ struct ThumbnailSidebar: View {
                             ForEach(0..<document.pageCount, id: \.self) { pageIndex in
                                 PageThumbnailItem(
                                     pageIndex: pageIndex,
-                                    pendingCount: pendingByPage[pageIndex] ?? 0
+                                    pendingCount: pendingByPage[pageIndex] ?? 0,
+                                    mediaHeight: thumbnailMediaHeight(for: document, pageIndex: pageIndex)
                                 )
                                 .id(pageIndex)
                             }
@@ -102,24 +122,27 @@ struct ThumbnailSidebar: View {
             )
         }
         .listStyle(.sidebar)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width.rounded()
+        } action: { newWidth in
+            guard newWidth > 0, abs(sidebarWidth - newWidth) >= 2 else { return }
+            sidebarWidth = newWidth
+        }
     }
 }
 
 private struct PageThumbnailItem: View {
     let pageIndex: Int
     let pendingCount: Int
+    let mediaHeight: CGFloat
     @Environment(PDFDocumentManager.self) private var documentManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var thumbnail: NSImage?
 
-    // Fixed-height media box so the row keeps a constant height whether the
-    // thumbnail is still loading or has arrived. Variable-height rows make the
-    // hosting view resize during NSTableCellView layout, which intermittently
-    // throws an AppKit constraint exception on document open (macOS 26).
-    private static let mediaHeight: CGFloat = 132
+    private static let renderScale: CGFloat = 0.75
 
     var body: some View {
-        let resolvedImage = thumbnail ?? documentManager.cachedThumbnail(for: pageIndex, scale: 0.5)
+        let resolvedImage = thumbnail ?? documentManager.cachedThumbnail(for: pageIndex, scale: Self.renderScale)
         VStack(spacing: 6) {
             ZStack {
                 if let image = resolvedImage {
@@ -140,7 +163,7 @@ private struct PageThumbnailItem: View {
                         .transition(.opacity)
                 }
             }
-            .frame(height: Self.mediaHeight)
+            .frame(height: mediaHeight)
             .frame(maxWidth: .infinity)
             .animation(
                 ReaderMotion.glide(ReaderMotion.fadeOut, reduceMotion: reduceMotion),
@@ -176,7 +199,7 @@ private struct PageThumbnailItem: View {
         .padding(.vertical, 6)
         .tag(pageIndex)
         .task(id: "\(pageIndex)-\(documentManager.thumbnailRevision(for: pageIndex))") {
-            thumbnail = await documentManager.renderPageAsync(pageIndex: pageIndex, scale: 0.5)
+            thumbnail = await documentManager.renderPageAsync(pageIndex: pageIndex, scale: Self.renderScale)
         }
     }
 }

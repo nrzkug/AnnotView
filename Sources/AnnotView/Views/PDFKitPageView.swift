@@ -136,6 +136,7 @@ struct PDFKitPageView: NSViewRepresentable {
            let targetPage = document.page(at: focusedAnnotation.pageIndex) {
             handledAnnotationNavigation = true
             view.lastAnnotationNavigationID = annotationNavigationID
+            context.coordinator.beginProgrammaticPageNavigation(to: focusedAnnotation.pageIndex)
             view.center(annotation: focusedAnnotation, on: targetPage) {
                 view.flashTextRange(for: focusedAnnotation)
                 view.handleAnnotationPresentation(
@@ -160,13 +161,14 @@ struct PDFKitPageView: NSViewRepresentable {
                 || currentPageIndex != selectedPageIndex
                 || context.coordinator.lastObservedPageIndex != selectedPageIndex
             if needsJump {
-                context.coordinator.lastObservedPageIndex = selectedPageIndex
+                context.coordinator.beginProgrammaticPageNavigation(to: selectedPageIndex)
                 if documentChanged {
                     let topDestination = PDFDestination(
                         page: targetPage,
                         at: CGPoint(x: 0, y: targetPage.bounds(for: view.displayBox).maxY)
                     )
                     view.go(to: topDestination)
+                    context.coordinator.finishProgrammaticPageNavigation()
                 } else {
                     view.glideToPageTop(targetPage)
                 }
@@ -196,15 +198,45 @@ struct PDFKitPageView: NSViewRepresentable {
         private var selectedPageIndex: Binding<Int>
         private var observer: NSObjectProtocol?
         var lastObservedPageIndex: Int?
+        /// Tracks an in-flight programmatic jump (thumbnail/outline/annotation click)
+        /// so a stale `PDFView.currentPage` read or delayed `.PDFViewPageChanged`
+        /// notification right as the glide settles never bounces `selectedPageIndex`
+        /// back to the previous page.
+        private var pendingProgrammaticPageIndex: Int?
+        private var clearPendingTask: Task<Void, Never>?
 
         init(selectedPageIndex: Binding<Int>) {
             self.selectedPageIndex = selectedPageIndex
         }
 
+        func beginProgrammaticPageNavigation(to pageIndex: Int) {
+            clearPendingTask?.cancel()
+            clearPendingTask = nil
+            pendingProgrammaticPageIndex = pageIndex
+            lastObservedPageIndex = pageIndex
+        }
+
+        func finishProgrammaticPageNavigation() {
+            clearPendingTask?.cancel()
+            clearPendingTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                self?.pendingProgrammaticPageIndex = nil
+                self?.clearPendingTask = nil
+            }
+        }
+
         func observe(_ view: AnnotationPDFView) {
             view.onViewportGlideSettled = { [weak self, weak view] in
                 guard let self, let view else { return }
-                self.syncObservedPage(from: view)
+                if self.pendingProgrammaticPageIndex != nil {
+                    // Keep the user's chosen target page instead of reading a
+                    // potentially stale PDFView.currentPage on the same frame
+                    // the scroll finished.
+                    self.finishProgrammaticPageNavigation()
+                } else {
+                    self.syncObservedPage(from: view)
+                }
             }
             observer = NotificationCenter.default.addObserver(
                 forName: .PDFViewPageChanged,
@@ -213,8 +245,17 @@ struct PDFKitPageView: NSViewRepresentable {
             ) { [weak self, weak view] _ in
                 Task { @MainActor [weak self, weak view] in
                     guard let self, let view else { return }
-                    // Avoid intermediate page flicker while gliding across multiple pages.
+                    // Avoid intermediate page flicker while gliding across pages.
                     guard !view.isViewportGlideActive else { return }
+                    if let pending = self.pendingProgrammaticPageIndex {
+                        let current = view.currentPage.flatMap { view.document?.validPageIndex(for: $0) }
+                        if current == pending {
+                            self.pendingProgrammaticPageIndex = nil
+                            self.clearPendingTask?.cancel()
+                            self.clearPendingTask = nil
+                        }
+                        return
+                    }
                     self.syncObservedPage(from: view)
                 }
             }
@@ -230,6 +271,8 @@ struct PDFKitPageView: NSViewRepresentable {
         }
 
         func stopObserving() {
+            clearPendingTask?.cancel()
+            clearPendingTask = nil
             if let observer { NotificationCenter.default.removeObserver(observer) }
         }
     }
