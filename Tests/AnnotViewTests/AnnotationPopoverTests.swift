@@ -201,6 +201,161 @@ struct AnnotationPopoverTests {
         }
     }
 
+    @Test
+    func visibleContentRectAndAnchorVisibilityRespectTopContentInset() {
+        let bounds = CGRect(x: 0, y: 0, width: 600, height: 800)
+        let inset: CGFloat = 52
+
+        // Non-flipped AppKit coordinates (y=0 at bottom, y=800 at top)
+        let nonFlippedVisible = AnnotationPopoverCoordinator.visibleContentRect(
+            bounds: bounds,
+            topContentInset: inset,
+            isFlipped: false
+        )
+        #expect(nonFlippedVisible == CGRect(x: 0, y: 0, width: 600, height: 748))
+        #expect(!AnnotationPopoverCoordinator.isAnchorVisible(
+            CGRect(x: 100, y: 760, width: 120, height: 20),
+            inBounds: bounds,
+            topContentInset: inset,
+            isFlipped: false
+        ))
+        #expect(AnnotationPopoverCoordinator.isAnchorVisible(
+            CGRect(x: 100, y: 600, width: 120, height: 20),
+            inBounds: bounds,
+            topContentInset: inset,
+            isFlipped: false
+        ))
+        #expect(!AnnotationPopoverCoordinator.isAnchorVisible(
+            CGRect(x: 100, y: -30, width: 120, height: 20),
+            inBounds: bounds,
+            topContentInset: inset,
+            isFlipped: false
+        ))
+        #expect(!AnnotationPopoverCoordinator.isAnchorVisible(
+            .null,
+            inBounds: bounds,
+            topContentInset: inset,
+            isFlipped: false
+        ))
+
+        // Flipped coordinates (y=0 at top, y=800 at bottom)
+        let flippedVisible = AnnotationPopoverCoordinator.visibleContentRect(
+            bounds: bounds,
+            topContentInset: inset,
+            isFlipped: true
+        )
+        #expect(flippedVisible == CGRect(x: 0, y: 52, width: 600, height: 748))
+        #expect(!AnnotationPopoverCoordinator.isAnchorVisible(
+            CGRect(x: 100, y: 10, width: 120, height: 20),
+            inBounds: bounds,
+            topContentInset: inset,
+            isFlipped: true
+        ))
+        #expect(AnnotationPopoverCoordinator.isAnchorVisible(
+            CGRect(x: 100, y: 60, width: 120, height: 20),
+            inBounds: bounds,
+            topContentInset: inset,
+            isFlipped: true
+        ))
+    }
+
+    @Test
+    func pdfViewScaleChangeKeepsOpenPopoverAttached() async throws {
+        let pdfView = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 800))
+        let document = makeSinglePagePDF()
+        let page = try #require(document.page(at: 0))
+        pdfView.document = document
+        pdfView.scaleFactor = 1.0
+
+        let annotation = Annotation(
+            kind: .highlight,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 400, width: 140, height: 20),
+            contents: "Zoom tracking comment",
+            author: "Reviewer"
+        )
+        pdfView.overlayAnnotations = [0: [annotation]]
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = pdfView
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        let coordinator = AnnotationPopoverCoordinator(hostView: pdfView)
+        defer { coordinator.reset() }
+
+        coordinator.handle(annotation, on: page, request: .documentClick)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(coordinator.presentedAnnotationID == annotation.id)
+
+        pdfView.scaleFactor = 1.5
+        NotificationCenter.default.post(name: .PDFViewScaleChanged, object: pdfView)
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(coordinator.presentedAnnotationID == annotation.id)
+        #expect(coordinator.policyContext == .pinnedPreview)
+    }
+
+    @Test
+    func dismissingEditorPopoverFadesAndAllowsSubsequentPresentation() async throws {
+        let pdfView = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 800))
+        let document = makeSinglePagePDF()
+        let page = try #require(document.page(at: 0))
+        pdfView.document = document
+
+        let first = Annotation(
+            kind: .highlight,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 500, width: 140, height: 20),
+            contents: "First editor note",
+            author: "Reviewer"
+        )
+        let second = Annotation(
+            kind: .highlight,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 360, width: 140, height: 20),
+            contents: "Second preview note",
+            author: "Reviewer"
+        )
+        pdfView.overlayAnnotations = [0: [first, second]]
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = pdfView
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        let coordinator = AnnotationPopoverCoordinator(hostView: pdfView)
+        defer { coordinator.reset() }
+
+        coordinator.handle(first, on: page, request: .explicitEdit)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(coordinator.policyContext == .editor)
+        #expect(coordinator.presentedAnnotationID == first.id)
+
+        // Dismiss editor (fades out over ReaderMotion.quick) then immediately queue next popover.
+        coordinator.dismiss()
+        #expect(coordinator.policyContext == .none)
+        #expect(coordinator.presentedAnnotationID == nil)
+
+        coordinator.handle(second, on: page, request: .documentClick)
+        try await Task.sleep(for: .milliseconds(260))
+
+        #expect(coordinator.presentedAnnotationID == second.id)
+        #expect(coordinator.policyContext == .pinnedPreview)
+    }
+
     private func makeSinglePagePDF() -> PDFDocument {
         let data = NSMutableData()
         var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)

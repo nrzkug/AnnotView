@@ -32,8 +32,10 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
     private var fadingPopover: NSPopover?
     private var hoverDismissTask: Task<Void, Never>?
     private var popoverMouseDownMonitor: Any?
+    private nonisolated(unsafe) var scaleObserver: NSObjectProtocol?
     private var positionedAnnotation: Annotation?
     private weak var positionedPage: PDFPage?
+    private var lastPositionedAnchor: CGRect?
 
     private struct PendingShow {
         let popover: NSPopover
@@ -44,6 +46,23 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
 
     init(hostView: AnnotationPDFView) {
         self.hostView = hostView
+        super.init()
+        scaleObserver = NotificationCenter.default.addObserver(
+            forName: .PDFViewScaleChanged,
+            object: hostView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.presentedAnnotationID != nil else { return }
+                self.reposition()
+            }
+        }
+    }
+
+    deinit {
+        if let scaleObserver {
+            NotificationCenter.default.removeObserver(scaleObserver)
+        }
     }
 
     var policyContext: AnnotationPresentationContext {
@@ -107,7 +126,7 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
 
     func reset() {
         pendingShow = nil
-        closeCurrentPopover(commitPendingEdit: false)
+        closeCurrentPopover(animated: false, commitPendingEdit: false)
     }
 
     func popoverWillClose(_ notification: Notification) {
@@ -123,6 +142,7 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             activePopover = nil
             positionedAnnotation = nil
             positionedPage = nil
+            lastPositionedAnchor = nil
             hoverDismissTask?.cancel()
             if let monitor = popoverMouseDownMonitor {
                 NSEvent.removeMonitor(monitor)
@@ -241,7 +261,7 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
                       popover.isShown else { return }
                 let target = NSSize(width: AnnotationPopoverView.width, height: ceil(height))
                 guard abs(popover.contentSize.height - target.height) > 0.5 else { return }
-                popover.contentSize = target
+                self.updatePopoverContentSize(popover, to: target)
                 self.applyOpaqueCardStyle(to: popover)
             },
             onPin: { [weak self] in
@@ -303,15 +323,14 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
 
         let height = AnnotationPopoverView.preferredHeight(for: annotation.contents ?? "")
         let target = NSSize(width: AnnotationPopoverView.width, height: height)
-        if abs(popover.contentSize.height - target.height) > 0.5 {
-            popover.contentSize = target
-        }
+        updatePopoverContentSize(popover, to: target)
         controller.rootView.model.configuration = configuration
 
         let anchor = hostView.convert(
             AnnotationOverlayRenderer.anchorBounds(for: annotation),
             from: page
         )
+        lastPositionedAnchor = anchor
         popover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
         applyOpaqueCardStyle(to: popover)
         monitorClicksInsidePopover()
@@ -380,11 +399,32 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
         // place instead of racing a closing popover (which broke click-to-select
         // and note dragging while a preview was showing).
         popover.behavior = .semitransient
-        popover.animates = true
+        popover.animates = !ReaderMotion.systemReduceMotion
         popover.delegate = self
         popover.contentSize = size
         popover.contentViewController = NSHostingController(rootView: rootView)
         return popover
+    }
+
+    private func updatePopoverContentSize(_ popover: NSPopover, to target: NSSize) {
+        guard abs(popover.contentSize.height - target.height) > 0.5
+            || abs(popover.contentSize.width - target.width) > 0.5 else {
+            return
+        }
+        if ReaderMotion.systemReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                context.allowsImplicitAnimation = false
+                popover.contentSize = target
+            }
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = ReaderMotion.normal
+            context.timingFunction = ReaderMotion.easeOutTimingFunction()
+            context.allowsImplicitAnimation = true
+            popover.contentSize = target
+        }
     }
 
     private func install(
@@ -428,12 +468,29 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
     ) {
         guard let hostView else { return }
         let anchor = hostView.convert(AnnotationOverlayRenderer.anchorBounds(for: annotation), from: page)
+        let reduceMotion = ReaderMotion.systemReduceMotion
+        // Suppress AppKit's default pop animation so both preview and editor
+        // popovers enter with the same ReaderMotion fade.
+        newPopover.animates = false
         newPopover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
         applyOpaqueCardStyle(to: newPopover)
+        newPopover.animates = !reduceMotion
+
+        if !reduceMotion, let window = newPopover.contentViewController?.view.window {
+            window.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = ReaderMotion.normal
+                context.timingFunction = ReaderMotion.easeOutTimingFunction()
+                context.allowsImplicitAnimation = true
+                window.animator().alphaValue = 1
+            }
+        }
+
         popover = newPopover
         activePopover = state
         positionedAnnotation = annotation
         positionedPage = page
+        lastPositionedAnchor = anchor
         monitorClicksInsidePopover()
         if case .preview(pinned: false) = state.kind {
             monitorHoverPreview(for: state.annotationID)
@@ -458,13 +515,72 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
         }
     }
 
-    /// Keep an open preview attached to its annotation as PDFKit scrolls.
+    /// Visible content rect of a PDF host view excluding the floating top toolbar inset.
+    static func visibleContentRect(
+        bounds: CGRect,
+        topContentInset: CGFloat,
+        isFlipped: Bool
+    ) -> CGRect {
+        let inset = max(0, min(topContentInset, bounds.height))
+        if isFlipped {
+            return CGRect(
+                x: bounds.minX,
+                y: bounds.minY + inset,
+                width: bounds.width,
+                height: max(0, bounds.height - inset)
+            )
+        } else {
+            return CGRect(
+                x: bounds.minX,
+                y: bounds.minY,
+                width: bounds.width,
+                height: max(0, bounds.height - inset)
+            )
+        }
+    }
+
+    /// Returns true when `anchor` intersects the visible viewport below `topContentInset`.
+    static func isAnchorVisible(
+        _ anchor: CGRect,
+        inBounds bounds: CGRect,
+        topContentInset: CGFloat,
+        isFlipped: Bool
+    ) -> Bool {
+        guard !anchor.isNull, !anchor.isEmpty else { return false }
+        let visibleRect = visibleContentRect(
+            bounds: bounds,
+            topContentInset: topContentInset,
+            isFlipped: isFlipped
+        )
+        guard !visibleRect.isEmpty else { return false }
+        return visibleRect.intersects(anchor)
+    }
+
+    private static func anchorsApproximatelyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) < 0.25
+            && abs(lhs.origin.y - rhs.origin.y) < 0.25
+            && abs(lhs.size.width - rhs.size.width) < 0.25
+            && abs(lhs.size.height - rhs.size.height) < 0.25
+    }
+
+    /// Keep an open preview or editor attached to its annotation as PDFKit scrolls or zooms.
     func reposition() {
         guard let popover, popover.isShown,
               let hostView,
               let annotation = positionedAnnotation,
               let page = positionedPage else { return }
         let anchor = hostView.convert(AnnotationOverlayRenderer.anchorBounds(for: annotation), from: page)
+        guard Self.isAnchorVisible(
+            anchor,
+            inBounds: hostView.bounds,
+            topContentInset: hostView.topContentInset,
+            isFlipped: hostView.isFlipped
+        ) else { return }
+        if let lastAnchor = lastPositionedAnchor,
+           Self.anchorsApproximatelyEqual(lastAnchor, anchor) {
+            return
+        }
+        lastPositionedAnchor = anchor
         popover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
     }
 
@@ -528,29 +644,29 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
         } else {
             discardPendingEdit(from: closingPopover)
         }
-        var closingPreview = false
-        if case .preview = activePopover?.kind { closingPreview = true }
-
         popover = nil
         activePopover = nil
         positionedAnnotation = nil
         positionedPage = nil
+        lastPositionedAnchor = nil
 
         guard let closingPopover else { return }
         guard animated,
-              closingPreview,
+              !ReaderMotion.systemReduceMotion,
               closingPopover.isShown,
               let window = closingPopover.contentViewController?.view.window else {
+            closingPopover.animates = false
             closingPopover.close()
             return
         }
 
         // Fade the whole popover window (background, arrow and content) before
-        // closing so a hover preview never blinks out between mouse positions.
+        // closing so previews and editors never blink out abruptly.
         closingPopover.animates = false
         fadingPopover = closingPopover
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.08
+            context.duration = ReaderMotion.quick
+            context.timingFunction = ReaderMotion.easeOutTimingFunction()
             context.allowsImplicitAnimation = true
             window.animator().alphaValue = 0
         } completionHandler: { [weak self] in

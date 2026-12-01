@@ -54,6 +54,7 @@ final class AnnotationPreviewModel {
 /// next one while the popover itself just repositions.
 struct AnnotationPreviewSwapView: View {
     var model: AnnotationPreviewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -84,9 +85,12 @@ struct AnnotationPreviewSwapView: View {
                 }
             )
             .id(model.configuration.annotation.id)
-            .transition(.opacity)
+            .transition(reduceMotion ? .identity : .opacity)
         }
-        .animation(.easeInOut(duration: 0.09), value: model.configuration.annotation.id)
+        .animation(
+            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
+            value: model.configuration.annotation.id
+        )
     }
 }
 
@@ -115,6 +119,7 @@ struct AnnotationPopoverView: View {
     @State private var menuTarget = AnnotationStatusMenuTarget()
     @State private var statusAnchorView: NSView?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let width: CGFloat = 368
     private static let textWidth: CGFloat = 340
@@ -152,16 +157,34 @@ struct AnnotationPopoverView: View {
         _draft = State(initialValue: contents)
     }
 
+    private var sectionMorphTransition: AnyTransition {
+        reduceMotion
+            ? .identity
+            : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
+    }
+
+    private var headerActionsTransition: AnyTransition {
+        reduceMotion
+            ? .identity
+            : .opacity.combined(with: .scale(scale: 0.94, anchor: .trailing))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             if isEditing {
                 editorSection
+                    .transition(sectionMorphTransition)
             } else {
                 commentSection
+                    .transition(sectionMorphTransition)
             }
         }
         .frame(width: Self.width, alignment: .leading)
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: isEditing
+        )
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             onHeightChange(height)
         }
@@ -219,6 +242,7 @@ struct AnnotationPopoverView: View {
                             .controlSize(.mini)
                             .frame(width: 28, height: 28)
                             .accessibilityLabel("Saving comment")
+                            .transition(reduceMotion ? .identity : .opacity)
                     } else {
                         GhostIconButton(
                             icon: "check",
@@ -228,8 +252,14 @@ struct AnnotationPopoverView: View {
                         ) {
                             commitEditing()
                         }
+                        .transition(reduceMotion ? .identity : .opacity)
                     }
                 }
+                .animation(
+                    ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
+                    value: isSaving
+                )
+                .transition(headerActionsTransition)
             } else {
                 HStack(spacing: 6) {
                     copyButton
@@ -237,10 +267,15 @@ struct AnnotationPopoverView: View {
                         beginEditing()
                     }
                 }
+                .transition(headerActionsTransition)
             }
 
             statusPill
         }
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: isEditing
+        )
         .padding(.init(top: 12, leading: 14, bottom: 0, trailing: 12))
     }
 
@@ -301,10 +336,22 @@ struct AnnotationPopoverView: View {
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .background(MenuAnchorView(view: $statusAnchorView))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressSinkButtonStyle())
         .fixedSize()
         .disabled(isSaving || isUpdatingStatus)
         .opacity((isSaving || isUpdatingStatus) ? 0.55 : 1)
+        .animation(
+            ReaderMotion.hover(hoveringStatus, reduceMotion: reduceMotion),
+            value: hoveringStatus
+        )
+        .animation(
+            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
+            value: isSaving || isUpdatingStatus
+        )
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: status
+        )
         .onHover { hoveringStatus = $0 }
         .accessibilityLabel("Review status: \(status.displayName)")
         .help("\(status.displayName): \(status.help)")
@@ -456,7 +503,9 @@ struct AnnotationPopoverView: View {
     private func beginEditing() {
         guard !isEditing else { return }
         draft = commentText
-        isEditing = true
+        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
+            isEditing = true
+        }
         onEditingChanged(true)
         onPendingEditChange(nil)
     }
@@ -470,7 +519,9 @@ struct AnnotationPopoverView: View {
             return
         }
         draft = commentText
-        isEditing = false
+        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
+            isEditing = false
+        }
         onEditingChanged(false)
     }
 
@@ -488,7 +539,9 @@ struct AnnotationPopoverView: View {
                     onEditingChanged(false)
                     onDismiss()
                 } else {
-                    isEditing = false
+                    ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
+                        isEditing = false
+                    }
                     onEditingChanged(false)
                 }
             } else {
@@ -532,10 +585,14 @@ struct AnnotationPopoverView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(commentText, forType: .string)
-        copied = true
+        ReaderMotion.perform(ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion)) {
+            copied = true
+        }
         Task {
             try? await Task.sleep(for: .seconds(1.4))
-            copied = false
+            ReaderMotion.perform(ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion)) {
+                copied = false
+            }
         }
     }
 
@@ -572,6 +629,11 @@ private struct GhostIconButton: View {
     let action: () -> Void
 
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var effectiveHovering: Bool {
+        isHovering?.wrappedValue ?? hovering
+    }
 
     var body: some View {
         Button(action: action) {
@@ -579,15 +641,28 @@ private struct GhostIconButton: View {
                 .resizable()
                 .scaledToFit()
                 .foregroundStyle(tint)
+                .contentTransition(.symbolEffect(.replace))
+                .animation(
+                    ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion),
+                    value: icon
+                )
                 .frame(width: 14, height: 14)
                 .frame(width: 28, height: 28)
-                .background(background ?? ((isHovering?.wrappedValue ?? hovering) ? Color.primary.opacity(0.06) : Color.clear))
+                .background(background ?? (effectiveHovering ? Color.primary.opacity(0.06) : Color.clear))
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .contentShape(Rectangle())
+                .animation(
+                    ReaderMotion.hover(effectiveHovering, reduceMotion: reduceMotion),
+                    value: effectiveHovering
+                )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressSinkButtonStyle(fixedWidth: 28))
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
+        .animation(
+            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
+            value: enabled
+        )
         .onHover { value in
             if let isHovering {
                 isHovering.wrappedValue = value
