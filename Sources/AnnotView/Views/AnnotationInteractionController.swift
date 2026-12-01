@@ -12,6 +12,10 @@ final class AnnotationInteractionController {
     var transientHoldDuration: Duration = .milliseconds(1_800)
     /// Fade-out duration for the transient highlight (`ReaderMotion.fadeOut` = 140ms).
     var transientFadeOutDuration: TimeInterval = ReaderMotion.fadeOut
+    /// Frame interval between transient fade-out ticks.
+    var transientFadeFrameInterval: Duration = .milliseconds(16)
+    /// Monotonic time source in seconds (injectable for deterministic testing).
+    var currentTime: @MainActor () -> TimeInterval = { CACurrentMediaTime() }
     /// Optional test override for `ReaderMotion.systemReduceMotion`.
     var reduceMotionOverride: Bool?
 
@@ -124,14 +128,11 @@ final class AnnotationInteractionController {
                 return
             }
 
-            let clock = ContinuousClock()
-            let fadeStart = clock.now
-            let frameInterval: Duration = .milliseconds(16)
+            let fadeStart = self.currentTime()
+            let frameInterval = self.transientFadeFrameInterval
             while !Task.isCancelled, self.transientAnnotationID == annotation.id {
-                let elapsed = fadeStart.duration(to: clock.now)
-                let seconds = Double(elapsed.components.seconds)
-                    + Double(elapsed.components.attoseconds) * 1e-18
-                let progress = min(1.0, max(0.0, seconds / fadeDuration))
+                let seconds = max(0.0, self.currentTime() - fadeStart)
+                let progress = min(1.0, seconds / fadeDuration)
                 // Smooth ease-out fade from 1.0 -> 0.0 over ReaderMotion.fadeOut (140ms).
                 let eased = 1.0 - pow(1.0 - progress, 2.0)
                 self.transientOpacity = CGFloat(max(0.0, 1.0 - eased))

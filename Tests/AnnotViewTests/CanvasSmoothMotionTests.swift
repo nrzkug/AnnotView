@@ -316,9 +316,23 @@ struct CanvasSmoothMotionTests {
                 recordedOpacities.append(opacity)
             }
         )
+        #expect(controller.transientFadeOutDuration == ReaderMotion.fadeOut)
         controller.reduceMotionOverride = false
-        controller.transientHoldDuration = .milliseconds(30)
-        controller.transientFadeOutDuration = ReaderMotion.fadeOut
+        controller.transientHoldDuration = .milliseconds(10)
+        controller.transientFadeFrameInterval = .milliseconds(1)
+
+        // Deterministic monotonic clock: advances by 35ms per sample (4 steps across 140ms)
+        // so parallel MainActor contention can never collapse the fade into a single tick.
+        var syntheticNow: TimeInterval = 100.0
+        var hasCapturedStart = false
+        controller.currentTime = {
+            if !hasCapturedStart {
+                hasCapturedStart = true
+                return syntheticNow
+            }
+            syntheticNow += ReaderMotion.fadeOut / 4.0
+            return syntheticNow
+        }
 
         let highlight = Annotation(
             kind: .highlight,
@@ -339,14 +353,15 @@ struct CanvasSmoothMotionTests {
 
         let deadline = ContinuousClock.now + .seconds(2)
         while controller.transientAnnotationID != nil && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(15))
+            try await Task.sleep(for: .milliseconds(10))
         }
 
         #expect(controller.transientAnnotationID == nil)
         #expect(controller.transientOpacity == 0)
-        // Must emit intermediate fading opacity steps rather than a hard 1 -> 0 blink.
+        // Must emit monotonically decreasing intermediate opacity steps rather than a hard 1 -> 0 blink.
         let intermediateSteps = recordedOpacities.filter { $0 > 0.01 && $0 < 0.99 }
-        #expect(!intermediateSteps.isEmpty)
+        #expect(intermediateSteps.count == 3)
+        #expect(intermediateSteps == intermediateSteps.sorted(by: >))
     }
 
     @Test @MainActor
