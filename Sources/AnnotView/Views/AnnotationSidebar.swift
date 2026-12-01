@@ -8,18 +8,14 @@ struct AnnotationSidebar: View {
     @State private var hoveringFilter = false
     @State private var filterMenuTarget = AnnotationStatusMenuTarget()
     @State private var filterAnchorView: NSView?
-    @State private var cachedSnapshot: SidebarSnapshot?
+    @State private var snapshotCache = SidebarSnapshotCache()
+    @State private var selectionTapTracker = SidebarSelectionTapTracker()
     /// Pages whose annotation section the user has folded away. Pages are
     /// expanded by default so newly loaded documents show every annotation.
     @State private var collapsedPages: Set<Int> = []
 
     private var snapshot: SidebarSnapshot {
-        if let cachedSnapshot,
-           cachedSnapshot.annotationsRevision == documentManager.annotationsRevision,
-           cachedSnapshot.statusFilter == statusFilter {
-            return cachedSnapshot
-        }
-        return SidebarSnapshot.build(
+        snapshotCache.snapshot(
             annotations: documentManager.annotations,
             annotationsRevision: documentManager.annotationsRevision,
             statusFilter: statusFilter
@@ -64,7 +60,8 @@ struct AnnotationSidebar: View {
                                             ForEach(pageGroup.threads) { thread in
                                                 AnnotationListItem(
                                                     annotation: thread.root,
-                                                    isListFocused: annotationListIsFocused
+                                                    isListFocused: annotationListIsFocused,
+                                                    selectionTapTracker: selectionTapTracker
                                                 ) {
                                                     annotationListIsFocused = true
                                                 }
@@ -74,7 +71,8 @@ struct AnnotationSidebar: View {
                                                     AnnotationListItem(
                                                         annotation: reply,
                                                         isReply: true,
-                                                        isListFocused: annotationListIsFocused
+                                                        isListFocused: annotationListIsFocused,
+                                                        selectionTapTracker: selectionTapTracker
                                                     ) {
                                                         annotationListIsFocused = true
                                                     }
@@ -88,6 +86,9 @@ struct AnnotationSidebar: View {
                                 }
                             }
                             .focused($annotationListIsFocused)
+                            .onDeleteCommand {
+                                deleteSelectedAnnotations()
+                            }
                             .onChange(of: documentManager.selectedAnnotationID) { _, selectedID in
                                 guard let selectedID,
                                       current.visibleAnnotationIDs.contains(selectedID) else { return }
@@ -113,12 +114,24 @@ struct AnnotationSidebar: View {
                 }
             }
         }
-        .onAppear { refreshSnapshot() }
-        .onChange(of: documentManager.annotationsRevision) { refreshSnapshot() }
-        .onChange(of: statusFilter) { refreshSnapshot() }
         .onChange(of: documentManager.documentURL) { collapsedPages.removeAll() }
         .onChange(of: current.visibleAnnotationIDs) { _, ids in
             documentManager.retainSelectedAnnotations(ids)
+        }
+    }
+
+    private func deleteSelectedAnnotations() {
+        guard !documentManager.isSavingAnnotation else { return }
+        let targets = documentManager.annotations.filter {
+            documentManager.selectedAnnotationIDs.contains($0.id) && $0.sourceID != nil
+        }
+        guard !targets.isEmpty else { return }
+        Task {
+            guard await AnnotationDeleteConfirmation.confirm(
+                count: targets.count,
+                from: NSApp.keyWindow ?? NSApp.mainWindow
+            ) else { return }
+            await documentManager.deleteAnnotations(targets)
         }
     }
 
@@ -132,17 +145,6 @@ struct AnnotationSidebar: View {
         }
     }
 
-    private func refreshSnapshot() {
-        let next = SidebarSnapshot.build(
-            annotations: documentManager.annotations,
-            annotationsRevision: documentManager.annotationsRevision,
-            statusFilter: statusFilter
-        )
-        if cachedSnapshot != next {
-            cachedSnapshot = next
-        }
-    }
-
     /// Native macOS list selection: the system draws the highlight and
     /// keyboard arrows move between annotations, each selection navigating.
     private func annotationSelectionBinding(visibleIDs: Set<UUID>) -> Binding<Set<UUID>> {
@@ -150,6 +152,9 @@ struct AnnotationSidebar: View {
             get: { documentManager.selectedAnnotationIDs.intersection(visibleIDs) },
             set: { ids in
                 annotationListIsFocused = true
+                if ids != documentManager.selectedAnnotationIDs {
+                    selectionTapTracker.recordSelectionChange(ids: ids)
+                }
                 documentManager.selectAnnotations(ids)
             }
         )
@@ -243,8 +248,7 @@ struct AnnotationSidebar: View {
 
     private func showStatusFilterMenu() {
         guard let anchor = filterAnchorView,
-              let window = anchor.window else { return }
-        let rectOnScreen = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+              anchor.window != nil else { return }
 
         filterMenuTarget.onSelect = { next in
             statusFilter = next
@@ -254,11 +258,7 @@ struct AnnotationSidebar: View {
             includeAll: true,
             target: filterMenuTarget
         )
-        menu.popUp(
-            positioning: nil,
-            at: NSPoint(x: max(rectOnScreen.minX, 8), y: rectOnScreen.minY - 6),
-            in: nil
-        )
+        AnnotationStatusMenu.popUp(menu, anchoredTo: anchor, alignment: .leading)
     }
 
     private func pageHeader(for pageGroup: AnnotationPageGroup) -> some View {
@@ -294,7 +294,59 @@ struct AnnotationSidebar: View {
     }
 }
 
-private struct SidebarSnapshot: Equatable {
+@MainActor
+final class SidebarSnapshotCache {
+    private var cached: SidebarSnapshot?
+    private(set) var buildCount = 0
+
+    func snapshot(
+        annotations: [Annotation],
+        annotationsRevision: Int,
+        statusFilter: Annotation.Status?
+    ) -> SidebarSnapshot {
+        if let cached,
+           cached.annotationsRevision == annotationsRevision,
+           cached.statusFilter == statusFilter {
+            return cached
+        }
+        buildCount += 1
+        let next = SidebarSnapshot.build(
+            annotations: annotations,
+            annotationsRevision: annotationsRevision,
+            statusFilter: statusFilter
+        )
+        cached = next
+        return next
+    }
+}
+
+/// Prevents the `mouseUp` tap gesture from re-navigating when `List(selection:)`
+/// already handled the click on `mouseDown` and triggered navigation.
+@MainActor
+final class SidebarSelectionTapTracker {
+    private var suppressedID: UUID?
+    private var recordedAt: ContinuousClock.Instant?
+
+    func recordSelectionChange(ids: Set<UUID>) {
+        if ids.count == 1, let id = ids.first {
+            suppressedID = id
+            recordedAt = ContinuousClock.now
+        } else {
+            suppressedID = nil
+            recordedAt = nil
+        }
+    }
+
+    func consumeSuppressedTap(for id: UUID) -> Bool {
+        guard suppressedID == id else { return false }
+        suppressedID = nil
+        let elapsed = recordedAt.map { ContinuousClock.now - $0 }
+        recordedAt = nil
+        return elapsed.map { $0 < .seconds(1) } ?? false
+    }
+}
+
+struct SidebarSnapshot: Equatable {
     let annotationsRevision: Int
     let statusFilter: Annotation.Status?
     let threads: [AnnotationThread]
@@ -320,25 +372,22 @@ private struct SidebarSnapshot: Equatable {
         annotationsRevision: Int,
         statusFilter: Annotation.Status?
     ) -> SidebarSnapshot {
-        var pending = 0
-        var filteredCount = 0
-        var filteredAnnotations: [Annotation] = []
-        if statusFilter != nil {
-            filteredAnnotations.reserveCapacity(annotations.count)
-        }
-        for annotation in annotations {
-            if annotation.status == .none {
-                pending += 1
+        let allThreads = AnnotationThreading.group(annotations)
+        let pending = allThreads.reduce(0) { $0 + ($1.root.status == .none ? 1 : 0) }
+        let threads: [AnnotationThread] = if let statusFilter {
+            allThreads.compactMap { thread in
+                if thread.root.status == statusFilter {
+                    return thread
+                }
+                // Replies default to `.none` even when their parent thread is resolved;
+                // only surface replies under explicit non-pending status filters.
+                guard statusFilter != .none else { return nil }
+                let matchingReplies = thread.replies.filter { $0.status == statusFilter }
+                guard !matchingReplies.isEmpty else { return nil }
+                return AnnotationThread(root: thread.root, replies: matchingReplies)
             }
-            if let statusFilter, annotation.status == statusFilter {
-                filteredCount += 1
-                filteredAnnotations.append(annotation)
-            }
-        }
-        let threads: [AnnotationThread] = if statusFilter != nil {
-            filteredAnnotations.map { AnnotationThread(root: $0, replies: []) }
         } else {
-            AnnotationThreading.group(annotations)
+            allThreads
         }
         var visibleIDs = Set<UUID>()
         visibleIDs.reserveCapacity(threads.count)
@@ -358,9 +407,9 @@ private struct SidebarSnapshot: Equatable {
             threads: threads,
             pageGroups: pageGroups,
             visibleAnnotationIDs: visibleIDs,
-            totalCount: annotations.count,
+            totalCount: allThreads.count,
             pendingCount: pending,
-            filteredCount: statusFilter == nil ? annotations.count : filteredCount
+            filteredCount: threads.count
         )
     }
 }
@@ -386,7 +435,7 @@ private struct PageSectionHeader: View {
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.tertiary)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    .opacity(isHovering ? 1 : 0)
+                    .opacity(isHovering || !isExpanded ? 1 : 0)
                     .accessibilityHidden(true)
                 Spacer(minLength: 8)
                 Text("\(count)")
@@ -410,7 +459,7 @@ private struct PageSectionHeader: View {
     }
 }
 
-private struct AnnotationPageGroup: Identifiable, Equatable {
+struct AnnotationPageGroup: Identifiable, Equatable {
     var id: Int { pageIndex }
     let pageIndex: Int
     let threads: [AnnotationThread]
@@ -426,6 +475,7 @@ private struct AnnotationListItem: View {
     let annotation: Annotation
     var isReply = false
     var isListFocused = false
+    let selectionTapTracker: SidebarSelectionTapTracker
     let onFocusList: () -> Void
 
     var body: some View {
@@ -472,7 +522,7 @@ private struct AnnotationListItem: View {
                                 ? (isEmphasizedSelection ? Color.white : (isDimmed ? Color.secondary : Color.primary))
                                 : (isEmphasizedSelection ? Color.white.opacity(0.78) : Color.secondary)
                         )
-                        .lineLimit(2)
+                        .lineLimit(isExpanded ? 6 : 2)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -540,14 +590,23 @@ private struct AnnotationListItem: View {
         }
         // List does not write its selection binding when the user clicks the
         // already-selected row.  Treat that click as an explicit navigation so
-        // a dismissed preview is restored and the PDF returns to the comment.
+        // a dismissed preview is restored and the PDF returns to the comment,
+        // without double-navigating when List already handled mouseDown.
         .onTapGesture {
             onFocusList()
             let modifiers = NSEvent.modifierFlags.intersection([.command, .shift])
-            if modifiers.isEmpty, documentManager.selectedAnnotationIDs == [annotation.id] {
+            if modifiers.isEmpty,
+               documentManager.selectedAnnotationIDs == [annotation.id],
+               !selectionTapTracker.consumeSuppressedTap(for: annotation.id) {
                 documentManager.goTo(annotation: annotation)
             }
         }
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded {
+                onFocusList()
+                documentManager.edit(annotation: annotation)
+            }
+        )
     }
 
     private var isSelected: Bool {
@@ -610,25 +669,27 @@ private struct AnnotationListItem: View {
         Button {
             showStatusMenu()
         } label: {
-            if documentManager.updatingAnnotationIDs.contains(annotation.id) {
-                ProgressView().controlSize(.mini)
-                    .frame(width: 26, height: 26)
-            } else {
-                Image(annotation.status.iconName, bundle: .module)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 13, height: 13)
-                    .foregroundStyle(statusControlInk)
-                    .frame(width: 26, height: 26)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(hoveringStatus
-                                ? (isEmphasizedSelection ? Color.white.opacity(0.16) : Color.primary.opacity(0.07))
-                                : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-                    .background(MenuAnchorView(view: $statusAnchorView))
+            Group {
+                if documentManager.updatingAnnotationIDs.contains(annotation.id) {
+                    ProgressView().controlSize(.mini)
+                        .frame(width: 26, height: 26)
+                } else {
+                    Image(annotation.status.iconName, bundle: .module)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 13, height: 13)
+                        .foregroundStyle(statusControlInk)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(hoveringStatus
+                                    ? (isEmphasizedSelection ? Color.white.opacity(0.16) : Color.primary.opacity(0.07))
+                                    : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
             }
+            .background(MenuAnchorView(view: $statusAnchorView))
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -640,8 +701,7 @@ private struct AnnotationListItem: View {
 
     private func showStatusMenu() {
         guard let anchor = statusAnchorView,
-              let window = anchor.window else { return }
-        let rectOnScreen = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+              anchor.window != nil else { return }
 
         menuTarget.onSelect = { next in
             if let next { setStatus(next) }
@@ -651,11 +711,7 @@ private struct AnnotationListItem: View {
             includeAll: false,
             target: menuTarget
         )
-        menu.popUp(
-            positioning: nil,
-            at: NSPoint(x: max(rectOnScreen.maxX - menu.size.width, 8), y: rectOnScreen.minY - 6),
-            in: nil
-        )
+        AnnotationStatusMenu.popUp(menu, anchoredTo: anchor, alignment: .trailing)
     }
 
     @ViewBuilder

@@ -1,5 +1,6 @@
 import AppKit
 import PDFKit
+import SwiftUI
 import Testing
 @testable import AnnotView
 
@@ -46,5 +47,28 @@ struct ReaderChromeLayoutTests {
         #expect(scroll.contentInsets.top == 0)
         #expect(!view.isWindowDragPoint(dragPoint))
         #expect(abs(view.convert(scroll.bounds, from: scroll).height - view.bounds.height) < 1)
+    }
+
+    @Test @MainActor
+    func toolbarSwatchAndStatusIconsUseDynamicRetinaDrawingHandlers() throws {
+        let swatch = ReaderSplitViewController<EmptyView, EmptyView, EmptyView, EmptyView>.swatchImage(
+            for: .yellow,
+            diameter: 14
+        )
+        #expect(swatch.size == NSSize(width: 14, height: 14))
+        #expect(!swatch.isTemplate)
+        // Drawing-handler-backed NSImage uses NSCustomImageRep rather than a 1x cached bitmap.
+        #expect(swatch.representations.contains { $0 is NSCustomImageRep })
+
+        let target = AnnotationStatusMenuTarget()
+        let menu = AnnotationStatusMenu.make(selection: .accepted, includeAll: true, target: target)
+        // "All Statuses" + separator + 5 selectable statuses
+        #expect(menu.items.count == 2 + Annotation.Status.selectableCases.count)
+        let acceptedItem = try #require(menu.items.first { $0.title == "Accepted" })
+        #expect(acceptedItem.state == .on)
+        let statusIcon = try #require(acceptedItem.image)
+        #expect(statusIcon.size == NSSize(width: 13, height: 13))
+        #expect(!statusIcon.isTemplate)
+        #expect(statusIcon.representations.contains { $0 is NSCustomImageRep })
     }
 }

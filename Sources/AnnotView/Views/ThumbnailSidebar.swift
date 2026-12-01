@@ -41,9 +41,24 @@ struct ThumbnailSidebar: View {
             Divider()
 
             if let document = documentManager.document, mode == .thumbnails {
-                List(selection: Bindable(documentManager).selectedPageIndex) {
-                    ForEach(0..<document.pageCount, id: \.self) { pageIndex in
-                        PageThumbnailItem(pageIndex: pageIndex)
+                let pendingByPage = documentManager.pendingCountByPage
+                ScrollViewReader { proxy in
+                    List(selection: Bindable(documentManager).selectedPageIndex) {
+                        ForEach(0..<document.pageCount, id: \.self) { pageIndex in
+                            PageThumbnailItem(
+                                pageIndex: pageIndex,
+                                pendingCount: pendingByPage[pageIndex] ?? 0
+                            )
+                            .id(pageIndex)
+                        }
+                    }
+                    .onAppear {
+                        proxy.scrollTo(documentManager.selectedPageIndex, anchor: .center)
+                    }
+                    .onChange(of: documentManager.selectedPageIndex) { _, pageIndex in
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            proxy.scrollTo(pageIndex, anchor: .center)
+                        }
                     }
                 }
             } else if documentManager.document != nil, hasOutline {
@@ -72,6 +87,7 @@ struct ThumbnailSidebar: View {
 
 private struct PageThumbnailItem: View {
     let pageIndex: Int
+    let pendingCount: Int
     @Environment(PDFDocumentManager.self) private var documentManager
     @State private var thumbnail: NSImage?
 
@@ -80,11 +96,6 @@ private struct PageThumbnailItem: View {
     // hosting view resize during NSTableCellView layout, which intermittently
     // throws an AppKit constraint exception on document open (macOS 26).
     private static let mediaHeight: CGFloat = 132
-
-    private var pendingCount: Int {
-        (documentManager.annotationsByPage[pageIndex] ?? [])
-            .reduce(0) { $0 + ($1.status == .none ? 1 : 0) }
-    }
 
     var body: some View {
         VStack(spacing: 6) {

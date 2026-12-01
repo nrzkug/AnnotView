@@ -379,18 +379,18 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
         item.menu = menu
     }
 
-    private static func swatchImage(for color: Annotation.Color, diameter: CGFloat) -> NSImage {
+    static func swatchImage(for color: Annotation.Color, diameter: CGFloat) -> NSImage {
         let size = NSSize(width: diameter, height: diameter)
-        let image = NSImage(size: size)
-        image.lockFocus()
-        let rect = NSRect(origin: .zero, size: size).insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(ovalIn: rect)
-        NSColor(red: color.red, green: color.green, blue: color.blue, alpha: 1).setFill()
-        path.fill()
-        NSColor.labelColor.withAlphaComponent(0.22).setStroke()
-        path.lineWidth = 1
-        path.stroke()
-        image.unlockFocus()
+        let image = NSImage(size: size, flipped: false) { bounds in
+            let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let path = NSBezierPath(ovalIn: rect)
+            NSColor(red: color.red, green: color.green, blue: color.blue, alpha: 1).setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+            return true
+        }
         image.isTemplate = false
         return image
     }

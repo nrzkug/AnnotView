@@ -32,10 +32,15 @@ final class PDFDocumentManager {
     private(set) var annotations: [Annotation] = [] {
         didSet {
             annotationsByPage = Dictionary(grouping: annotations, by: \.pageIndex)
+            let nextPendingByPage = Self.computePendingCountsByPage(annotations)
+            if pendingCountByPage != nextPendingByPage {
+                pendingCountByPage = nextPendingByPage
+            }
             annotationsRevision &+= 1
         }
     }
     private(set) var annotationsRevision = 0
+    private(set) var pendingCountByPage: [Int: Int] = [:]
     private(set) var isLoadingAnnotations = false
     private(set) var externalFileChangeDetected = false
     private(set) var focusedAnnotation: Annotation?
@@ -343,7 +348,24 @@ final class PDFDocumentManager {
     }
 
     var hasPendingAnnotations: Bool {
-        annotations.contains { $0.status == .none }
+        !pendingCountByPage.isEmpty
+    }
+
+    static func pendingRootAnnotations(in annotations: [Annotation]) -> [Annotation] {
+        let knownIDs = Set(annotations.compactMap(\.sourceID))
+        return annotations.filter { annotation in
+            guard annotation.status == .none else { return false }
+            guard let parentID = annotation.inReplyToSourceID else { return true }
+            return !knownIDs.contains(parentID)
+        }
+    }
+
+    private static func computePendingCountsByPage(_ annotations: [Annotation]) -> [Int: Int] {
+        var counts: [Int: Int] = [:]
+        for annotation in pendingRootAnnotations(in: annotations) {
+            counts[annotation.pageIndex, default: 0] += 1
+        }
+        return counts
     }
 
     func goToNextPendingAnnotation() {
@@ -355,8 +377,9 @@ final class PDFDocumentManager {
     }
 
     private func navigatePendingAnnotation(forward: Bool) {
-        let pending = annotations.filter { $0.status == .none }
+        let pending = Self.pendingRootAnnotations(in: annotations)
         guard !pending.isEmpty else { return }
+        let pendingIDs = Set(pending.map(\.id))
 
         let target: Annotation
         if let selectedID = selectedAnnotationID,
@@ -368,10 +391,10 @@ final class PDFDocumentManager {
         } else if let selectedID = selectedAnnotationID,
                   let allIndex = annotations.firstIndex(where: { $0.id == selectedID }) {
             if forward {
-                target = annotations[(allIndex + 1)...].first(where: { $0.status == .none })
+                target = annotations[(allIndex + 1)...].first(where: { pendingIDs.contains($0.id) })
                     ?? pending[0]
             } else {
-                target = annotations[..<allIndex].last(where: { $0.status == .none })
+                target = annotations[..<allIndex].last(where: { pendingIDs.contains($0.id) })
                     ?? pending[pending.count - 1]
             }
         } else {
@@ -1112,7 +1135,23 @@ final class PDFDocumentManager {
     private struct MarkedTextCacheKey: Hashable {
         let sourceID: String
         let pageIndex: Int
-        let quadCoords: [CGFloat]
+        let quadPoints: [CGPoint]
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.sourceID == rhs.sourceID
+                && lhs.pageIndex == rhs.pageIndex
+                && lhs.quadPoints == rhs.quadPoints
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(sourceID)
+            hasher.combine(pageIndex)
+            hasher.combine(quadPoints.count)
+            for point in quadPoints {
+                hasher.combine(point.x)
+                hasher.combine(point.y)
+            }
+        }
     }
 
     private struct CachedMarkedText {
@@ -1126,22 +1165,33 @@ final class PDFDocumentManager {
 
     private func replaceAnnotationsPreservingSelection(with replacements: [Annotation]) {
         let oldByPage = annotationsByPage
-        let selectedSourceIDs = Set(annotations.lazy
-            .filter { self.selectedAnnotationIDs.contains($0.id) }
-            .compactMap(\.sourceID))
-        let primarySourceID = annotations.first(where: { $0.id == selectedAnnotationID })?.sourceID
+        var selectedSourceIDs = Set<String>()
+        var primarySourceID: String?
         let focusedSourceID = focusedAnnotation?.sourceID
 
+        // Single pass over existing annotations to collect selection/preserved IDs
+        // and marked-text cache keys without allocating temporary [CGFloat] arrays.
+        var preservedIDs: [String: UUID] = [:]
+        preservedIDs.reserveCapacity(annotations.count)
         var cachedMarkedText: [MarkedTextCacheKey: CachedMarkedText] = [:]
         cachedMarkedText.reserveCapacity(annotations.count)
         for annotation in annotations {
             guard let sourceID = annotation.sourceID else { continue }
-            let key = MarkedTextCacheKey(
-                sourceID: sourceID,
-                pageIndex: annotation.pageIndex,
-                quadCoords: annotation.quadPoints.flatMap { [$0.x, $0.y] }
-            )
-            cachedMarkedText[key] = CachedMarkedText(value: annotation.markedText)
+            preservedIDs[sourceID] = annotation.id
+            if selectedAnnotationIDs.contains(annotation.id) {
+                selectedSourceIDs.insert(sourceID)
+            }
+            if annotation.id == selectedAnnotationID {
+                primarySourceID = sourceID
+            }
+            if annotation.quadPoints.count >= 4 {
+                let key = MarkedTextCacheKey(
+                    sourceID: sourceID,
+                    pageIndex: annotation.pageIndex,
+                    quadPoints: annotation.quadPoints
+                )
+                cachedMarkedText[key] = CachedMarkedText(value: annotation.markedText)
+            }
         }
 
         // Re-parsing mints a fresh id for every annotation; carry each
@@ -1151,28 +1201,22 @@ final class PDFDocumentManager {
         // the popover coordinator dismisses a preview that is still valid
         // (e.g. right after a comment save).
         var remapped = replacements
-        var preservedIDs: [String: UUID] = [:]
-        for annotation in annotations {
-            if let sourceID = annotation.sourceID {
-                preservedIDs[sourceID] = annotation.id
-            }
-        }
-        for index in remapped.indices {
-            guard let sourceID = remapped[index].sourceID,
-                  let preservedID = preservedIDs[sourceID] else { continue }
-            remapped[index].id = preservedID
-        }
         var pendingMarkedTextRequests: [AnnotationMarkedTextExtractor.Request] = []
         for index in remapped.indices {
             if let sourceID = remapped[index].sourceID {
-                let key = MarkedTextCacheKey(
-                    sourceID: sourceID,
-                    pageIndex: remapped[index].pageIndex,
-                    quadCoords: remapped[index].quadPoints.flatMap { [$0.x, $0.y] }
-                )
-                if let cached = cachedMarkedText[key] {
-                    remapped[index].markedText = cached.value
-                    continue
+                if let preservedID = preservedIDs[sourceID] {
+                    remapped[index].id = preservedID
+                }
+                if remapped[index].quadPoints.count >= 4 {
+                    let key = MarkedTextCacheKey(
+                        sourceID: sourceID,
+                        pageIndex: remapped[index].pageIndex,
+                        quadPoints: remapped[index].quadPoints
+                    )
+                    if let cached = cachedMarkedText[key] {
+                        remapped[index].markedText = cached.value
+                        continue
+                    }
                 }
             }
             if remapped[index].quadPoints.count >= 4 {
@@ -1187,17 +1231,28 @@ final class PDFDocumentManager {
             }
         }
 
-        annotations = remapped
-        selectedAnnotationIDs = Set(remapped.lazy
+        if remapped != annotations {
+            annotations = remapped
+        }
+        let nextSelectedIDs = Set(remapped.lazy
             .filter { annotation in
                 annotation.sourceID.map(selectedSourceIDs.contains) == true
             }
             .map(\.id))
-        selectedAnnotationID = primarySourceID.flatMap { sourceID in
+        if selectedAnnotationIDs != nextSelectedIDs {
+            selectedAnnotationIDs = nextSelectedIDs
+        }
+        let nextSelectedID = primarySourceID.flatMap { sourceID in
             remapped.first(where: { $0.sourceID == sourceID })?.id
-        } ?? remapped.first(where: { selectedAnnotationIDs.contains($0.id) })?.id
+        } ?? remapped.first(where: { nextSelectedIDs.contains($0.id) })?.id
+        if selectedAnnotationID != nextSelectedID {
+            selectedAnnotationID = nextSelectedID
+        }
         if let focusedSourceID {
-            focusedAnnotation = remapped.first(where: { $0.sourceID == focusedSourceID })
+            let nextFocused = remapped.first(where: { $0.sourceID == focusedSourceID })
+            if focusedAnnotation != nextFocused {
+                focusedAnnotation = nextFocused
+            }
         }
 
         let newByPage = annotationsByPage

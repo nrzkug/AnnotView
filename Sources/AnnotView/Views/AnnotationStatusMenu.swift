@@ -20,12 +20,21 @@ struct MenuAnchorView: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if view !== nsView {
+            DispatchQueue.main.async { self.view = nsView }
+        }
+    }
 }
 
 
 @MainActor
 enum AnnotationStatusMenu {
+    enum HorizontalAlignment {
+        case leading
+        case trailing
+    }
+
     static func make(
         selection: Annotation.Status?,
         includeAll: Bool,
@@ -61,6 +70,32 @@ enum AnnotationStatusMenu {
         return menu
     }
 
+    /// Presents `menu` asynchronously anchored to `anchor` so Accessibility
+    /// (`AXPress`) callers return immediately instead of timing out with
+    /// `kAXErrorCannotComplete` (-25204), and AppKit binds the menu lifecycle
+    /// to `anchor.window` so it never leaves an orphaned/occluded popup.
+    static func popUp(
+        _ menu: NSMenu,
+        anchoredTo anchor: NSView,
+        alignment: HorizontalAlignment
+    ) {
+        DispatchQueue.main.async { [weak anchor] in
+            guard let anchor, let window = anchor.window else { return }
+            let rectOnScreen = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+            let y: CGFloat = anchor.isFlipped ? anchor.bounds.maxY + 6 : anchor.bounds.minY - 6
+            let x: CGFloat
+            switch alignment {
+            case .leading:
+                x = anchor.bounds.minX
+            case .trailing:
+                let idealX = anchor.bounds.maxX - menu.size.width
+                let overflowLeft = max(0, 8 - (rectOnScreen.maxX - menu.size.width))
+                x = idealX + overflowLeft
+            }
+            menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: anchor)
+        }
+    }
+
     private static func item(
         title: String,
         icon: String?,
@@ -83,15 +118,15 @@ enum AnnotationStatusMenu {
         return item
     }
 
-    private static func tintedIcon(_ name: String, tint: NSColor) -> NSImage? {
+    static func tintedIcon(_ name: String, tint: NSColor) -> NSImage? {
         guard let base = Bundle.module.image(forResource: name) else { return nil }
         let size = NSSize(width: 13, height: 13)
-        let image = NSImage(size: size)
-        image.lockFocus()
-        base.draw(in: NSRect(origin: .zero, size: size))
-        tint.set()
-        NSRect(origin: .zero, size: size).fill(using: .sourceAtop)
-        image.unlockFocus()
+        let image = NSImage(size: size, flipped: false) { rect in
+            base.draw(in: rect)
+            tint.set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
         image.isTemplate = false
         return image
     }
