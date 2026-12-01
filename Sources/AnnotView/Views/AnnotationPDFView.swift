@@ -1103,6 +1103,11 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         let pageCenter = CGPoint(x: effectiveRect.midX, y: effectiveRect.midY)
 
         if let targetOrigin = centeredOrigin(forPagePoint: pageCenter, on: page) {
+            let currentOrigin = currentScrollOrigin()
+            let distance = hypot(targetOrigin.x - currentOrigin.x, targetOrigin.y - currentOrigin.y)
+            if !isReduceMotionEnabled, distance > CGFloat(ViewportGlideMath.positionTolerance) {
+                popoverCoordinator.dismissPreviewIfDifferent(from: annotation.id)
+            }
             glideViewport(to: targetOrigin, completion: completion)
             return
         }

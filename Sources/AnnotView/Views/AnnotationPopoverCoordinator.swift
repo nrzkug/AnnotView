@@ -30,6 +30,7 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
     /// A preview that is currently fading out. A new popover may not be shown
     /// until this one has fully closed, otherwise the new show cancels the fade.
     private var fadingPopover: NSPopover?
+    private var pendingFlushTask: Task<Void, Never>?
     private var hoverDismissTask: Task<Void, Never>?
     private var popoverMouseDownMonitor: Any?
     private nonisolated(unsafe) var scaleObserver: NSObjectProtocol?
@@ -126,7 +127,19 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
 
     func reset() {
         pendingShow = nil
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
         closeCurrentPopover(animated: false, commitPendingEdit: false)
+    }
+
+    /// Dismisses an open preview for a different annotation before the viewport
+    /// glides away so the outgoing card never drags or flickers during the scroll.
+    func dismissPreviewIfDifferent(from targetAnnotationID: UUID) {
+        guard let active = activePopover,
+              active.annotationID != targetAnnotationID,
+              case .preview = active.kind else { return }
+        pendingShow = nil
+        closeCurrentPopover(animated: true, commitPendingEdit: true)
     }
 
     func popoverWillClose(_ notification: Notification) {
@@ -150,13 +163,24 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             }
         }
         // A popover can only be shown once its predecessor has fully closed:
-        // showing a second popover on the same positioning view while the first
-        // is still closing silently fails (NSPopover race). Flush the queued
-        // replacement now that the close is done.
+        // showing a second popover on the same positioning view synchronously
+        // inside popoverDidClose can be silently dropped by AppKit. Defer the
+        // flush by one beat so the replacement reliably appears.
         if closedPopover === fadingPopover {
             fadingPopover = nil
         }
-        flushPendingShow()
+        schedulePendingShowFlush()
+    }
+
+    private func schedulePendingShowFlush() {
+        guard pendingShow != nil else { return }
+        pendingFlushTask?.cancel()
+        pendingFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(30))
+            guard !Task.isCancelled else { return }
+            self?.pendingFlushTask = nil
+            self?.flushPendingShow()
+        }
     }
 
     private func flushPendingShow() {
@@ -323,7 +347,6 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
 
         let height = AnnotationPopoverView.preferredHeight(for: annotation.contents ?? "")
         let target = NSSize(width: AnnotationPopoverView.width, height: height)
-        updatePopoverContentSize(popover, to: target)
         controller.rootView.model.configuration = configuration
 
         let anchor = hostView.convert(
@@ -331,8 +354,21 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             from: page
         )
         lastPositionedAnchor = anchor
+
+        // Disable NSPopover's own show animation and size animation during an
+        // in-place reposition: calling popover.show(...) on an already-shown
+        // popover with animates == true while contentSize is animating causes
+        // AppKit to flicker the outgoing card before jumping to the new anchor.
+        let restoreAnimates = !ReaderMotion.systemReduceMotion
+        popover.animates = false
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            popover.contentSize = target
+        }
         popover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
         applyOpaqueCardStyle(to: popover)
+        popover.animates = restoreAnimates
         monitorClicksInsidePopover()
 
         if case .preview(pinned: false) = state.kind {
@@ -469,22 +505,11 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
         guard let hostView else { return }
         let anchor = hostView.convert(AnnotationOverlayRenderer.anchorBounds(for: annotation), from: page)
         let reduceMotion = ReaderMotion.systemReduceMotion
-        // Suppress AppKit's default pop animation so both preview and editor
-        // popovers enter with the same ReaderMotion fade.
-        newPopover.animates = false
+        // Let AppKit drive the entrance natively (instead of showing at alpha 1
+        // and snapping to 0 afterwards, which flashes a frame before fading in).
+        newPopover.animates = !reduceMotion
         newPopover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
         applyOpaqueCardStyle(to: newPopover)
-        newPopover.animates = !reduceMotion
-
-        if !reduceMotion, let window = newPopover.contentViewController?.view.window {
-            window.alphaValue = 0
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = ReaderMotion.normal
-                context.timingFunction = ReaderMotion.easeOutTimingFunction()
-                context.allowsImplicitAnimation = true
-                window.animator().alphaValue = 1
-            }
-        }
 
         popover = newPopover
         activePopover = state
@@ -581,7 +606,10 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             return
         }
         lastPositionedAnchor = anchor
+        let restoreAnimates = !ReaderMotion.systemReduceMotion
+        popover.animates = false
         popover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
+        popover.animates = restoreAnimates
     }
 
     /// The system popover draws a glass background on macOS 26. The card should
@@ -676,13 +704,7 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
                 if self.fadingPopover === closingPopover {
                     self.fadingPopover = nil
                 }
-                // The delegate notification normally flushes the queue. Give
-                // AppKit a beat first: showing the next popover in the same
-                // turn as the close can be dropped. The delayed flush also
-                // keeps a queued preview from being stranded if no close
-                // notification arrives.
-                try? await Task.sleep(for: .milliseconds(30))
-                self.flushPendingShow()
+                self.schedulePendingShowFlush()
             }
         }
     }
