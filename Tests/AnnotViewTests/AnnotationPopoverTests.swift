@@ -350,7 +350,14 @@ struct AnnotationPopoverTests {
         #expect(coordinator.presentedAnnotationID == nil)
 
         coordinator.handle(second, on: page, request: .documentClick)
-        try await Task.sleep(for: .milliseconds(260))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if coordinator.presentedAnnotationID == second.id,
+               coordinator.policyContext == .pinnedPreview {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
 
         #expect(coordinator.presentedAnnotationID == second.id)
         #expect(coordinator.policyContext == .pinnedPreview)
