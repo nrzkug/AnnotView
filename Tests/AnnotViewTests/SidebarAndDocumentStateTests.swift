@@ -137,6 +137,65 @@ struct SidebarAndDocumentStateTests {
         manager.goToNextPendingAnnotation()
         #expect(manager.selectedAnnotationID == manager.annotations.first(where: { $0.sourceID == "3 0" })?.id)
     }
+
+    @Test
+    func sidebarSnapshotPageIndexResolvesRootsAndRepliesForAutoExpand() {
+        let rootOnPage2 = makeAnnotation(sourceID: "20 0", pageIndex: 2, status: .none)
+        let replyOnPage2 = makeAnnotation(sourceID: "21 0", inReplyTo: "20 0", pageIndex: 2, status: .none)
+        let rootOnPage5 = makeAnnotation(sourceID: "22 0", pageIndex: 5, status: .completed)
+
+        let snapshot = SidebarSnapshot.build(
+            annotations: [rootOnPage2, replyOnPage2, rootOnPage5],
+            annotationsRevision: 1,
+            statusFilter: nil
+        )
+
+        #expect(snapshot.pageIndex(of: rootOnPage2.id) == 2)
+        #expect(snapshot.pageIndex(of: replyOnPage2.id) == 2)
+        #expect(snapshot.pageIndex(of: rootOnPage5.id) == 5)
+        #expect(snapshot.pageIndex(of: UUID()) == nil)
+    }
+
+    @Test
+    func sidebarSnapshotCountsTrackBothPendingAndTotalChanges() {
+        let a = makeAnnotation(sourceID: "30 0", pageIndex: 0, status: .none)
+        let b = makeAnnotation(sourceID: "31 0", pageIndex: 0, status: .completed)
+        let c = makeAnnotation(sourceID: "32 0", pageIndex: 1, status: .none)
+
+        let initial = SidebarSnapshot.build(annotations: [a, b, c], annotationsRevision: 1, statusFilter: nil)
+        #expect(initial.totalCount == 3)
+        #expect(initial.pendingCount == 2)
+
+        // Removing a pending annotation changes both totalCount and pendingCount.
+        let afterDelete = SidebarSnapshot.build(annotations: [a, b], annotationsRevision: 2, statusFilter: nil)
+        #expect(afterDelete.totalCount == 2)
+        #expect(afterDelete.pendingCount == 1)
+
+        // Resolving the remaining pending annotation keeps totalCount == 2 and sets pendingCount == 0.
+        let resolvedA = makeAnnotation(sourceID: "30 0", pageIndex: 0, status: .completed)
+        let allReviewed = SidebarSnapshot.build(annotations: [resolvedA, b], annotationsRevision: 3, statusFilter: nil)
+        #expect(allReviewed.totalCount == 2)
+        #expect(allReviewed.pendingCount == 0)
+    }
+
+    @Test
+    func chromeStatePresentSearchIncrementsFocusRequests() {
+        let suiteName = "SidebarAndDocumentStateTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let chrome = ReaderChromeState(defaults: defaults)
+        #expect(!chrome.searchIsPresented)
+        #expect(chrome.searchFocusRequestID == 0)
+
+        chrome.presentSearch()
+        #expect(chrome.searchIsPresented)
+        #expect(chrome.searchFocusRequestID == 1)
+
+        chrome.presentSearch()
+        #expect(chrome.searchIsPresented)
+        #expect(chrome.searchFocusRequestID == 2)
+    }
 }
 
 private struct StubAnnotationParser: AnnotationParsing {

@@ -8,6 +8,7 @@ struct ThumbnailSidebar: View {
     }
 
     @Environment(PDFDocumentManager.self) private var documentManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mode: Mode = .thumbnails
 
     private var hasOutline: Bool {
@@ -16,7 +17,10 @@ struct ThumbnailSidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Sidebar", selection: $mode) {
+            Picker(
+                "Sidebar",
+                selection: $mode.animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion))
+            ) {
                 ForEach(Mode.allCases, id: \.self) { option in
                     Text(option.rawValue)
                         .tag(option)
@@ -34,52 +38,68 @@ struct ThumbnailSidebar: View {
             .padding(.horizontal, 10)
             .onChange(of: hasOutline) { _, hasOutline in
                 if !hasOutline {
-                    mode = .thumbnails
+                    ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
+                        mode = .thumbnails
+                    }
                 }
             }
 
             Divider()
 
-            if let document = documentManager.document, mode == .thumbnails {
-                let pendingByPage = documentManager.pendingCountByPage
-                ScrollViewReader { proxy in
-                    List(selection: Bindable(documentManager).selectedPageIndex) {
-                        ForEach(0..<document.pageCount, id: \.self) { pageIndex in
-                            PageThumbnailItem(
-                                pageIndex: pageIndex,
-                                pendingCount: pendingByPage[pageIndex] ?? 0
-                            )
-                            .id(pageIndex)
+            ZStack {
+                if let document = documentManager.document, mode == .thumbnails {
+                    let pendingByPage = documentManager.pendingCountByPage
+                    ScrollViewReader { proxy in
+                        List(selection: Bindable(documentManager).selectedPageIndex) {
+                            ForEach(0..<document.pageCount, id: \.self) { pageIndex in
+                                PageThumbnailItem(
+                                    pageIndex: pageIndex,
+                                    pendingCount: pendingByPage[pageIndex] ?? 0
+                                )
+                                .id(pageIndex)
+                            }
+                        }
+                        .onAppear {
+                            proxy.scrollTo(documentManager.selectedPageIndex, anchor: .center)
+                        }
+                        .onChange(of: documentManager.selectedPageIndex) { _, pageIndex in
+                            ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
+                                proxy.scrollTo(pageIndex, anchor: .center)
+                            }
                         }
                     }
-                    .onAppear {
-                        proxy.scrollTo(documentManager.selectedPageIndex, anchor: .center)
-                    }
-                    .onChange(of: documentManager.selectedPageIndex) { _, pageIndex in
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            proxy.scrollTo(pageIndex, anchor: .center)
+                    .transition(.opacity)
+                } else if documentManager.document != nil, hasOutline {
+                    List(documentManager.outlineItems, children: \.childItems) { item in
+                        Button {
+                            if let pageIndex = item.pageIndex {
+                                documentManager.selectedPageIndex = pageIndex
+                            }
+                        } label: {
+                            Text(item.title)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .buttonStyle(.plain)
+                        .disabled(item.pageIndex == nil)
                     }
+                    .transition(.opacity)
+                } else if documentManager.document != nil {
+                    ContentUnavailableView("No Outline", systemImage: "list.bullet.indent")
+                        .transition(.opacity)
+                } else {
+                    ContentUnavailableView("No Document", systemImage: "doc", description: Text("Open a PDF to view pages or outline"))
+                        .transition(.opacity)
                 }
-            } else if documentManager.document != nil, hasOutline {
-                List(documentManager.outlineItems, children: \.childItems) { item in
-                    Button {
-                        if let pageIndex = item.pageIndex {
-                            documentManager.selectedPageIndex = pageIndex
-                        }
-                    } label: {
-                        Text(item.title)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(item.pageIndex == nil)
-                }
-            } else if documentManager.document != nil {
-                ContentUnavailableView("No Outline", systemImage: "list.bullet.indent")
-            } else {
-                ContentUnavailableView("No Document", systemImage: "doc", description: Text("Open a PDF to view pages or outline"))
             }
+            .animation(
+                ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+                value: mode
+            )
+            .animation(
+                ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+                value: documentManager.document != nil
+            )
         }
         .listStyle(.sidebar)
     }
@@ -89,6 +109,7 @@ private struct PageThumbnailItem: View {
     let pageIndex: Int
     let pendingCount: Int
     @Environment(PDFDocumentManager.self) private var documentManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var thumbnail: NSImage?
 
     // Fixed-height media box so the row keeps a constant height whether the
@@ -98,14 +119,16 @@ private struct PageThumbnailItem: View {
     private static let mediaHeight: CGFloat = 132
 
     var body: some View {
+        let resolvedImage = thumbnail ?? documentManager.cachedThumbnail(for: pageIndex, scale: 0.5)
         VStack(spacing: 6) {
-            Group {
-                if let image = thumbnail ?? documentManager.cachedThumbnail(for: pageIndex, scale: 0.5) {
+            ZStack {
+                if let image = resolvedImage {
                     Image(nsImage: image)
                         .interpolation(.high)
                         .resizable()
                         .scaledToFit()
                         .shadow(radius: 1, y: 1)
+                        .transition(.opacity)
                 } else {
                     RoundedRectangle(cornerRadius: 3)
                         .fill(Color(nsColor: .separatorColor).opacity(0.15))
@@ -114,10 +137,15 @@ private struct PageThumbnailItem: View {
                             ProgressView()
                                 .controlSize(.mini)
                         }
+                        .transition(.opacity)
                 }
             }
             .frame(height: Self.mediaHeight)
             .frame(maxWidth: .infinity)
+            .animation(
+                ReaderMotion.glide(ReaderMotion.fadeOut, reduceMotion: reduceMotion),
+                value: resolvedImage != nil
+            )
             HStack(spacing: 5) {
                 Text("Page \(pageIndex + 1)")
                     .font(.caption)
@@ -126,14 +154,24 @@ private struct PageThumbnailItem: View {
                     Text("\(pendingCount)")
                         .font(.system(size: 10, weight: .semibold))
                         .monospacedDigit()
+                        .contentTransition(.numericText())
                         .foregroundStyle(.white)
                         .padding(.horizontal, 5)
                         .frame(minWidth: 16)
                         .frame(height: 15)
                         .background(Color.orange, in: Capsule())
                         .accessibilityLabel("\(pendingCount) pending annotations")
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .scale(scale: 0.85).combined(with: .opacity)
+                        )
                 }
             }
+            .animation(
+                ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+                value: pendingCount
+            )
         }
         .padding(.vertical, 6)
         .tag(pageIndex)

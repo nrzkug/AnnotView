@@ -3,6 +3,7 @@ import SwiftUI
 
 struct AnnotationSidebar: View {
     @Environment(PDFDocumentManager.self) private var documentManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var statusFilter: Annotation.Status?
     @FocusState private var annotationListIsFocused: Bool
     @State private var hoveringFilter = false
@@ -44,73 +45,87 @@ struct AnnotationSidebar: View {
                     statusFilterHeader(snapshot: current)
                     Divider()
 
-                    if current.threads.isEmpty {
-                        emptyFilterState
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        ScrollViewReader { proxy in
-                            List(selection: annotationSelectionBinding(visibleIDs: current.visibleAnnotationIDs)) {
-                                ForEach(current.pageGroups) { pageGroup in
-                                    // Folding is drawn by the header itself: macOS'
-                                    // Section(isExpanded:) only behaves in sidebar-style
-                                    // lists and appends a trailing chevron that clips
-                                    // the count.
-                                    Section {
-                                        if !collapsedPages.contains(pageGroup.pageIndex) {
-                                            ForEach(pageGroup.threads) { thread in
-                                                AnnotationListItem(
-                                                    annotation: thread.root,
-                                                    isListFocused: annotationListIsFocused,
-                                                    selectionTapTracker: selectionTapTracker
-                                                ) {
-                                                    annotationListIsFocused = true
-                                                }
-                                                .id(thread.root.id)
-
-                                                ForEach(thread.replies) { reply in
+                    ZStack {
+                        if current.threads.isEmpty {
+                            emptyFilterState
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.opacity)
+                        } else {
+                            ScrollViewReader { proxy in
+                                List(selection: annotationSelectionBinding(visibleIDs: current.visibleAnnotationIDs)) {
+                                    ForEach(current.pageGroups) { pageGroup in
+                                        // Folding is drawn by the header itself: macOS'
+                                        // Section(isExpanded:) only behaves in sidebar-style
+                                        // lists and appends a trailing chevron that clips
+                                        // the count.
+                                        Section {
+                                            if !collapsedPages.contains(pageGroup.pageIndex) {
+                                                ForEach(pageGroup.threads) { thread in
                                                     AnnotationListItem(
-                                                        annotation: reply,
-                                                        isReply: true,
+                                                        annotation: thread.root,
                                                         isListFocused: annotationListIsFocused,
                                                         selectionTapTracker: selectionTapTracker
                                                     ) {
                                                         annotationListIsFocused = true
                                                     }
-                                                    .id(reply.id)
+                                                    .id(thread.root.id)
+
+                                                    ForEach(thread.replies) { reply in
+                                                        AnnotationListItem(
+                                                            annotation: reply,
+                                                            isReply: true,
+                                                            isListFocused: annotationListIsFocused,
+                                                            selectionTapTracker: selectionTapTracker
+                                                        ) {
+                                                            annotationListIsFocused = true
+                                                        }
+                                                        .id(reply.id)
+                                                    }
                                                 }
                                             }
+                                        } header: {
+                                            pageHeader(for: pageGroup)
                                         }
-                                    } header: {
-                                        pageHeader(for: pageGroup)
+                                    }
+                                }
+                                .focused($annotationListIsFocused)
+                                .onDeleteCommand {
+                                    deleteSelectedAnnotations()
+                                }
+                                .onChange(of: documentManager.selectedAnnotationID) { _, selectedID in
+                                    guard let selectedID,
+                                          current.visibleAnnotationIDs.contains(selectedID) else { return }
+                                    // Selecting from the page (or keyboard) must reveal
+                                    // the row even if its page section is folded; the
+                                    // row only exists after the expansion is applied.
+                                    if let pageIndex = current.pageIndex(of: selectedID),
+                                       collapsedPages.contains(pageIndex) {
+                                        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
+                                            collapsedPages.remove(pageIndex)
+                                        }
+                                        DispatchQueue.main.async {
+                                            ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
+                                                proxy.scrollTo(selectedID, anchor: .center)
+                                            }
+                                        }
+                                        return
+                                    }
+                                    ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
+                                        proxy.scrollTo(selectedID, anchor: .center)
                                     }
                                 }
                             }
-                            .focused($annotationListIsFocused)
-                            .onDeleteCommand {
-                                deleteSelectedAnnotations()
-                            }
-                            .onChange(of: documentManager.selectedAnnotationID) { _, selectedID in
-                                guard let selectedID,
-                                      current.visibleAnnotationIDs.contains(selectedID) else { return }
-                                // Selecting from the page (or keyboard) must reveal
-                                // the row even if its page section is folded; the
-                                // row only exists after the expansion is applied.
-                                if let pageIndex = current.pageIndex(of: selectedID),
-                                   collapsedPages.contains(pageIndex) {
-                                    collapsedPages.remove(pageIndex)
-                                    DispatchQueue.main.async {
-                                        withAnimation(.easeInOut(duration: 0.15)) {
-                                            proxy.scrollTo(selectedID, anchor: .center)
-                                        }
-                                    }
-                                    return
-                                }
-                                withAnimation(.easeInOut(duration: 0.15)) {
-                                    proxy.scrollTo(selectedID, anchor: .center)
-                                }
-                            }
+                            .transition(.opacity)
                         }
                     }
+                    .animation(
+                        ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+                        value: current.threads.isEmpty
+                    )
+                    .animation(
+                        ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+                        value: statusFilter
+                    )
                 }
             }
         }
@@ -136,7 +151,7 @@ struct AnnotationSidebar: View {
     }
 
     private func togglePage(_ pageIndex: Int) {
-        withAnimation(.snappy(duration: 0.2)) {
+        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
             if collapsedPages.contains(pageIndex) {
                 collapsedPages.remove(pageIndex)
             } else {
@@ -172,7 +187,9 @@ struct AnnotationSidebar: View {
                     .font(.system(size: 12, weight: .semibold))
             }
             Button("Show All Annotations") {
-                self.statusFilter = nil
+                ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
+                    self.statusFilter = nil
+                }
             }
             .buttonStyle(.link)
             .font(.system(size: 12))
@@ -181,36 +198,54 @@ struct AnnotationSidebar: View {
     }
 
     private func statusFilterHeader(snapshot: SidebarSnapshot) -> some View {
-        HStack(spacing: 8) {
+        let summary = summaryText(for: snapshot)
+        let reviewedFraction: CGFloat = snapshot.totalCount > 0
+            ? CGFloat(max(0, snapshot.totalCount - snapshot.pendingCount)) / CGFloat(snapshot.totalCount)
+            : 0
+        let showsProgress = snapshot.totalCount > 0 && snapshot.totalCount > snapshot.pendingCount
+        return HStack(spacing: 8) {
             statusFilterMenu
             Spacer(minLength: 8)
-            Text(summaryText(for: snapshot))
+            Text(summary)
                 .font(.system(size: 11))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .contentTransition(.numericText())
+                .animation(
+                    ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion),
+                    value: summary
+                )
                 .help(summaryHelp(for: snapshot))
         }
         .padding(.horizontal, 14)
         .frame(height: 40)
         .overlay(alignment: .bottom) {
-            if snapshot.totalCount > 0 && snapshot.totalCount > snapshot.pendingCount {
-                GeometryReader { proxy in
-                    let fraction = CGFloat(snapshot.totalCount - snapshot.pendingCount) / CGFloat(snapshot.totalCount)
-                    ZStack(alignment: .leading) {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.06))
-                            .frame(width: proxy.size.width, height: 2)
-                        Rectangle()
-                            .fill(Color.green.opacity(0.85))
-                            .frame(width: proxy.size.width * fraction, height: 2)
-                            .animation(.easeInOut(duration: 0.25), value: snapshot.pendingCount)
+            Group {
+                if showsProgress {
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.06))
+                                .frame(width: proxy.size.width, height: 2)
+                            Rectangle()
+                                .fill(Color.green.opacity(0.85))
+                                .frame(width: proxy.size.width * reviewedFraction, height: 2)
+                        }
                     }
+                    .frame(height: 2)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
-                .frame(height: 2)
-                .allowsHitTesting(false)
             }
+            .animation(
+                ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion),
+                value: reviewedFraction
+            )
+            .animation(
+                ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+                value: showsProgress
+            )
         }
     }
 
@@ -241,7 +276,15 @@ struct AnnotationSidebar: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .onHover { hoveringFilter = $0 }
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: statusFilter
+        )
+        .onHover { hovering in
+            ReaderMotion.perform(ReaderMotion.hover(hovering, reduceMotion: reduceMotion)) {
+                hoveringFilter = hovering
+            }
+        }
         .accessibilityLabel("Filter annotations by status: \(filterTitle)")
         .help("Filter by status")
     }
@@ -251,7 +294,9 @@ struct AnnotationSidebar: View {
               anchor.window != nil else { return }
 
         filterMenuTarget.onSelect = { next in
-            statusFilter = next
+            ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
+                statusFilter = next
+            }
         }
         let menu = AnnotationStatusMenu.make(
             selection: statusFilter,
@@ -423,6 +468,7 @@ private struct PageSectionHeader: View {
     let isExpanded: Bool
     let onToggle: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
     var body: some View {
@@ -436,19 +482,28 @@ private struct PageSectionHeader: View {
                     .foregroundStyle(.tertiary)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     .opacity(isHovering || !isExpanded ? 1 : 0)
+                    .animation(
+                        ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion),
+                        value: isExpanded
+                    )
                     .accessibilityHidden(true)
                 Spacer(minLength: 8)
                 Text("\(count)")
                     .font(.system(size: 11))
                     .monospacedDigit()
+                    .contentTransition(.numericText())
                     .foregroundStyle(.secondary)
+                    .animation(
+                        ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion),
+                        value: count
+                    )
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .padding(.trailing, 14)
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
+            ReaderMotion.perform(ReaderMotion.hover(hovering, reduceMotion: reduceMotion)) {
                 isHovering = hovering
             }
         }
@@ -469,6 +524,7 @@ private struct AnnotationListItem: View {
     @Environment(PDFDocumentManager.self) private var documentManager
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveringStatus = false
     @State private var menuTarget = AnnotationStatusMenuTarget()
     @State private var statusAnchorView: NSView?
@@ -546,6 +602,18 @@ private struct AnnotationListItem: View {
             }
         }
         .opacity(isDimmed ? 0.76 : 1)
+        .animation(
+            ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion),
+            value: isExpanded
+        )
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: isDimmed
+        )
+        .animation(
+            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
+            value: isEmphasizedSelection
+        )
         .padding(.leading, isReply ? 16 : 0)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -693,7 +761,11 @@ private struct AnnotationListItem: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .onHover { hoveringStatus = $0 }
+        .onHover { hovering in
+            ReaderMotion.perform(ReaderMotion.hover(hovering, reduceMotion: reduceMotion)) {
+                hoveringStatus = hovering
+            }
+        }
         .disabled(statusUpdateIsInProgress)
         .accessibilityLabel("Status: \(annotation.status.displayName)")
         .help("\(annotation.status.displayName): \(annotation.status.help)")

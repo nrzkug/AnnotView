@@ -144,6 +144,7 @@ private struct MainReaderPaneView: View {
     @Environment(PDFDocumentManager.self) private var documentManager
     @Environment(ReaderChromeState.self) private var chromeState
     @Environment(PDFSearchController.self) private var searchController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFieldIsFocused: Bool
     @State private var escapeMonitor: Any?
     @State private var hostWindow: NSWindow?
@@ -184,114 +185,147 @@ private struct MainReaderPaneView: View {
 
     @ViewBuilder
     private var reader: some View {
-        if let document = documentManager.document {
-            PDFKitPageView(
-                document: document,
-                topContentInset: chromeState.titleBarHeight,
-                annotationsByPage: documentManager.annotationsByPage,
-                focusedAnnotation: documentManager.focusedAnnotation,
-                annotationNavigationID: documentManager.annotationNavigationID,
-                annotationPresentationRequest: documentManager.annotationPresentationRequest,
-                selectedAnnotationID: documentManager.selectedAnnotationID,
-                onSelectAnnotationRequest: { id in
-                    documentManager.selectAnnotation(id)
-                },
-                onDeselectAnnotationRequest: {
-                    documentManager.deselectAnnotation()
-                },
-                searchResults: searchController.results,
-                searchResultsRevision: searchController.resultsRevision,
-                currentSearchResultIndex: searchController.currentResultIndex,
-                searchNavigationID: searchController.navigationID,
-                zoomAction: documentManager.zoomAction,
-                zoomRequestID: documentManager.zoomRequestID,
-                annotationTool: chromeState.annotationTool,
-                onCreateMarkupRequest: { kind, selection in
-                    Task { await documentManager.createMarkup(kind: kind, selection: selection) }
-                },
-                onCreateNoteRequest: { location in
-                    Task {
-                        if let created = await documentManager.createNote(at: location) {
-                            documentManager.edit(annotation: created)
+        ZStack {
+            if let document = documentManager.document {
+                PDFKitPageView(
+                    document: document,
+                    topContentInset: chromeState.titleBarHeight,
+                    annotationsByPage: documentManager.annotationsByPage,
+                    annotationsRevision: documentManager.annotationsRevision,
+                    focusedAnnotation: documentManager.focusedAnnotation,
+                    annotationNavigationID: documentManager.annotationNavigationID,
+                    annotationPresentationRequest: documentManager.annotationPresentationRequest,
+                    selectedAnnotationID: documentManager.selectedAnnotationID,
+                    onSelectAnnotationRequest: { id in
+                        documentManager.selectAnnotation(id)
+                    },
+                    onDeselectAnnotationRequest: {
+                        documentManager.deselectAnnotation()
+                    },
+                    searchResults: searchController.results,
+                    searchResultsRevision: searchController.resultsRevision,
+                    currentSearchResultIndex: searchController.currentResultIndex,
+                    searchNavigationID: searchController.navigationID,
+                    zoomAction: documentManager.zoomAction,
+                    zoomRequestID: documentManager.zoomRequestID,
+                    annotationTool: chromeState.annotationTool,
+                    onCreateMarkupRequest: { kind, selection in
+                        Task { await documentManager.createMarkup(kind: kind, selection: selection) }
+                    },
+                    onCreateNoteRequest: { location in
+                        Task {
+                            if let created = await documentManager.createNote(at: location) {
+                                documentManager.edit(annotation: created)
+                            }
                         }
-                    }
-                },
-                onCreateInsertTextRequest: { location in
-                    Task {
-                        if let created = await documentManager.createCaret(at: location) {
-                            documentManager.edit(annotation: created)
+                    },
+                    onCreateInsertTextRequest: { location in
+                        Task {
+                            if let created = await documentManager.createCaret(at: location) {
+                                documentManager.edit(annotation: created)
+                            }
                         }
-                    }
-                },
-                onUpdateAnnotation: { annotation, contents in
-                    await documentManager.updateAnnotation(
-                        annotation,
-                        contents: contents
-                    )
-                },
-                onUpdateStatus: { annotation, status in
-                    await documentManager.updateStatus(of: annotation, to: status)
-                },
-                onMoveAnnotationRequest: { annotation, rect in
-                    Task { await documentManager.move(annotation, to: rect) }
-                },
-                onDeleteAnnotation: { annotation in
-                    guard await AnnotationDeleteConfirmation.confirm(
-                        count: 1,
-                        from: NSApp.keyWindow ?? NSApp.mainWindow
-                    ) else { return false }
-                    return await documentManager.deleteAnnotation(annotation)
-                },
-                selectedPageIndex: Bindable(documentManager).selectedPageIndex
-            )
-            .background(Color(nsColor: .underPageBackgroundColor))
-            .overlay(alignment: .top) {
-                LinearGradient(
-                    colors: [
-                        Color(nsColor: .underPageBackgroundColor),
-                        Color(nsColor: .underPageBackgroundColor).opacity(0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
+                    },
+                    onUpdateAnnotation: { annotation, contents in
+                        await documentManager.updateAnnotation(
+                            annotation,
+                            contents: contents
+                        )
+                    },
+                    onUpdateStatus: { annotation, status in
+                        await documentManager.updateStatus(of: annotation, to: status)
+                    },
+                    onMoveAnnotationRequest: { annotation, rect in
+                        Task { await documentManager.move(annotation, to: rect) }
+                    },
+                    onDeleteAnnotation: { annotation in
+                        guard await AnnotationDeleteConfirmation.confirm(
+                            count: 1,
+                            from: NSApp.keyWindow ?? NSApp.mainWindow
+                        ) else { return false }
+                        return await documentManager.deleteAnnotation(annotation)
+                    },
+                    selectedPageIndex: Bindable(documentManager).selectedPageIndex
                 )
-                .frame(height: 18)
-                .allowsHitTesting(false)
-            }
-            .overlay(alignment: .bottom) {
-                // A shared container lets the stacked glass capsules sample
-                // one another and blend as they appear and disappear.
-                GlassEffectContainer(spacing: 8) {
-                    VStack(spacing: 8) {
-                        if documentManager.externalFileChangeDetected {
-                            externalFileChangeBanner
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
-                        if chromeState.searchIsPresented {
-                            searchBar
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .background(Color(nsColor: .underPageBackgroundColor))
+                .overlay(alignment: .top) {
+                    LinearGradient(
+                        colors: [
+                            Color(nsColor: .underPageBackgroundColor),
+                            Color(nsColor: .underPageBackgroundColor).opacity(0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 18)
+                    .allowsHitTesting(false)
+                }
+                .overlay(alignment: .bottom) {
+                    // A shared container lets the stacked glass capsules sample
+                    // one another and blend as they appear and disappear.
+                    GlassEffectContainer(spacing: 8) {
+                        VStack(spacing: 8) {
+                            if documentManager.externalFileChangeDetected {
+                                externalFileChangeBanner
+                                    .transition(floatingCapsuleTransition)
+                            }
+                            if chromeState.searchIsPresented {
+                                searchBar
+                                    .transition(floatingCapsuleTransition)
+                            }
                         }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                    .animation(
+                        chromeState.searchIsPresented
+                            ? ReaderMotion.settle(ReaderMotion.panel, reduceMotion: reduceMotion)
+                            : ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
+                        value: chromeState.searchIsPresented
+                    )
+                    .animation(
+                        documentManager.externalFileChangeDetected
+                            ? ReaderMotion.settle(ReaderMotion.panel, reduceMotion: reduceMotion)
+                            : ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
+                        value: documentManager.externalFileChangeDetected
+                    )
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 16)
-                .animation(.snappy(duration: 0.2), value: chromeState.searchIsPresented)
-                .animation(.snappy(duration: 0.2), value: documentManager.externalFileChangeDetected)
-            }
-        } else {
-            ContentUnavailableView {
-                Label("No PDF Open", systemImage: "doc.richtext")
-            } description: {
-                Text("Open a PDF document to read and review annotations.")
-            } actions: {
-                Button("Open PDF…") {
-                    documentManager.requestOpenPanel()
+                .transition(.opacity)
+            } else {
+                ContentUnavailableView {
+                    Label("No PDF Open", systemImage: "doc.richtext")
+                } description: {
+                    Text("Open a PDF document to read and review annotations.")
+                } actions: {
+                    Button("Open PDF…") {
+                        documentManager.requestOpenPanel()
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .textBackgroundColor))
+                .ignoresSafeArea()
+                .transition(.opacity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .textBackgroundColor))
-            .ignoresSafeArea()
         }
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: documentManager.document != nil
+        )
+    }
+
+    private var floatingCapsuleTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .scale(scale: 0.94, anchor: .bottom)
+                .combined(with: .offset(y: 8))
+                .combined(with: .opacity),
+            removal: .scale(scale: 0.96, anchor: .bottom)
+                .combined(with: .offset(y: 4))
+                .combined(with: .opacity)
+        )
     }
 
     private var searchBar: some View {
@@ -337,23 +371,44 @@ private struct MainReaderPaneView: View {
                         chromeState.searchIsPresented = false
                     }
 
-                if searchController.isSearching {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else if !searchController.query.isEmpty {
-                    FloatingBarIconButton(
-                        systemImage: "xmark.circle.fill",
-                        iconSize: 12,
-                        iconWeight: .regular,
-                        buttonSize: 20,
-                        foreground: .secondary,
-                        accessibilityLabel: "Clear search",
-                        help: "Clear search"
-                    ) {
-                        searchController.query = ""
-                        focusSearchField(selectAll: false)
+                ZStack {
+                    if searchController.isSearching {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity.combined(with: .scale(scale: 0.85))
+                            )
+                    } else if !searchController.query.isEmpty {
+                        FloatingBarIconButton(
+                            systemImage: "xmark.circle.fill",
+                            iconSize: 12,
+                            iconWeight: .regular,
+                            buttonSize: 20,
+                            foreground: .secondary,
+                            accessibilityLabel: "Clear search",
+                            help: "Clear search"
+                        ) {
+                            searchController.query = ""
+                            focusSearchField(selectAll: false)
+                        }
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .opacity.combined(with: .scale(scale: 0.85))
+                        )
                     }
                 }
+                .frame(width: 20, height: 20)
+                .animation(
+                    ReaderMotion.glide(ReaderMotion.fadeOut, reduceMotion: reduceMotion),
+                    value: searchController.isSearching
+                )
+                .animation(
+                    ReaderMotion.glide(ReaderMotion.fadeOut, reduceMotion: reduceMotion),
+                    value: searchController.query.isEmpty
+                )
             }
             .padding(.leading, 4)
             .frame(width: 210)
@@ -362,9 +417,11 @@ private struct MainReaderPaneView: View {
                 Text(searchController.resultSummary)
                     .font(.system(size: 11))
                     .monospacedDigit()
+                    .contentTransition(.numericText())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .padding(.horizontal, 2)
+                    .transition(.opacity)
             }
 
             Divider()
@@ -418,6 +475,10 @@ private struct MainReaderPaneView: View {
         .frame(height: 36)
         .glassEffect(.regular, in: Capsule())
         .fixedSize()
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: searchController.resultSummary
+        )
         .onAppear {
             focusSearchField(selectAll: true)
         }
@@ -530,6 +591,7 @@ private struct FloatingBarIconButton: View {
     let help: String
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
     var body: some View {
@@ -544,11 +606,15 @@ private struct FloatingBarIconButton: View {
                 )
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressSinkButtonStyle(fixedWidth: buttonSize))
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.35 : 1)
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: isDisabled
+        )
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
+            ReaderMotion.perform(ReaderMotion.hover(hovering, reduceMotion: reduceMotion)) {
                 isHovering = hovering
             }
         }
@@ -655,6 +721,7 @@ private struct PaneWindowAccessor: NSViewRepresentable {
 struct AnnotationToolControlView: View {
     @Bindable var chromeState: ReaderChromeState
     let documentManager: PDFDocumentManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var isEnabled: Bool {
         documentManager.document != nil
@@ -679,10 +746,19 @@ struct AnnotationToolControlView: View {
         }
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)
+        .animation(
+            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            value: enabled
+        )
     }
 
     private var annotationToolPicker: some View {
-        Picker("Annotation Tool", selection: $chromeState.annotationTool.animation()) {
+        Picker(
+            "Annotation Tool",
+            selection: $chromeState.annotationTool.animation(
+                ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion)
+            )
+        ) {
             ForEach(AnnotationTool.allCases, id: \.self) { tool in
                 Label {
                     Text(tool.label)
