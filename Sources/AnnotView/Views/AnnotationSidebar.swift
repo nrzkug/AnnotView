@@ -649,6 +649,7 @@ private struct AnnotationListItem: View {
         // a dismissed preview is restored and the PDF returns to the comment,
         // without double-navigating when List already handled mouseDown.
         .onTapGesture {
+            guard (NSApp.currentEvent?.clickCount ?? 1) == 1 else { return }
             onFocusList()
             let modifiers = NSEvent.modifierFlags.intersection([.command, .shift])
             if modifiers.isEmpty,

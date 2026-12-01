@@ -11,6 +11,7 @@ struct ThumbnailSidebar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mode: Mode = .thumbnails
     @State private var sidebarWidth: CGFloat = 220
+    @State private var pageSelectionTapTracker = ThumbnailSelectionTapTracker()
 
     private var hasOutline: Bool {
         !documentManager.outlineItems.isEmpty
@@ -72,7 +73,12 @@ struct ThumbnailSidebar: View {
                         List(
                             selection: Binding(
                                 get: { documentManager.selectedPageIndex },
-                                set: { documentManager.navigateToPage($0) }
+                                set: { pageIndex in
+                                    if pageIndex != documentManager.selectedPageIndex {
+                                        pageSelectionTapTracker.recordSelectionChange(pageIndex: pageIndex)
+                                    }
+                                    documentManager.navigateToPage(pageIndex)
+                                }
                             )
                         ) {
                             ForEach(0..<document.pageCount, id: \.self) { pageIndex in
@@ -83,7 +89,8 @@ struct ThumbnailSidebar: View {
                                 )
                                 .id(pageIndex)
                                 .onTapGesture {
-                                    if documentManager.selectedPageIndex == pageIndex {
+                                    if documentManager.selectedPageIndex == pageIndex,
+                                       !pageSelectionTapTracker.consumeSuppressedTap(for: pageIndex) {
                                         documentManager.navigateToPage(pageIndex)
                                     }
                                 }
@@ -211,5 +218,26 @@ private struct PageThumbnailItem: View {
         .task(id: "\(pageIndex)-\(documentManager.thumbnailRevision(for: pageIndex))") {
             thumbnail = await documentManager.renderPageAsync(pageIndex: pageIndex, scale: Self.renderScale)
         }
+    }
+}
+
+/// Prevents the `mouseUp` tap gesture from re-navigating when `List(selection:)`
+/// already handled the click on `mouseDown` and triggered navigation.
+@MainActor
+final class ThumbnailSelectionTapTracker {
+    private var suppressedPageIndex: Int?
+    private var recordedAt: ContinuousClock.Instant?
+
+    func recordSelectionChange(pageIndex: Int) {
+        suppressedPageIndex = pageIndex
+        recordedAt = ContinuousClock.now
+    }
+
+    func consumeSuppressedTap(for pageIndex: Int) -> Bool {
+        guard suppressedPageIndex == pageIndex else { return false }
+        suppressedPageIndex = nil
+        let elapsed = recordedAt.map { ContinuousClock.now - $0 }
+        recordedAt = nil
+        return elapsed.map { $0 < .seconds(1) } ?? false
     }
 }

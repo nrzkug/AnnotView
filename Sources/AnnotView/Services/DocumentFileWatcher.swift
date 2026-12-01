@@ -36,6 +36,7 @@ final class DocumentFileWatcher {
     private var ioTask: Task<Void, Never>?
     private var watchGeneration: UInt64 = 0
     private var isSuppressed = false
+    private var desiredSuppressed = false
     private var onExternalChange: (@MainActor () -> Void)?
 
     deinit {
@@ -46,6 +47,7 @@ final class DocumentFileWatcher {
         stop()
         watchGeneration &+= 1
         let generation = watchGeneration
+        self.watchedPath = url.path
         self.onExternalChange = onExternalChange
 
         ioTask = Task.detached(priority: .utility) { [weak self] in
@@ -68,8 +70,16 @@ final class DocumentFileWatcher {
 
     /// Suppresses external change notifications while AnnotView itself is writing to disk.
     func setSuppressed(_ suppressed: Bool) {
-        isSuppressed = suppressed
-        if !suppressed {
+        desiredSuppressed = suppressed
+        if suppressed {
+            isSuppressed = true
+            debounceTask?.cancel()
+            debounceTask = nil
+        } else {
+            guard watchedPath != nil else {
+                isSuppressed = false
+                return
+            }
             refreshSignatureAndReattachIfNeeded()
         }
     }
@@ -91,6 +101,7 @@ final class DocumentFileWatcher {
         knownSignature = nil
         onExternalChange = nil
         isSuppressed = false
+        desiredSuppressed = false
     }
 
     private func refreshSignatureAndReattachIfNeeded() {
@@ -109,6 +120,9 @@ final class DocumentFileWatcher {
                 self.knownSignature = signature
                 if let newFD, newFD >= 0 {
                     self.attachDispatchSource(fileDescriptor: newFD)
+                }
+                if !self.desiredSuppressed {
+                    self.isSuppressed = false
                 }
             }
         }

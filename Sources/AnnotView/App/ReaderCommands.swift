@@ -204,9 +204,19 @@ struct ReaderCommands: Commands {
     }
 
     @MainActor
-    static func activePDFView(in window: NSWindow? = NSApp?.keyWindow ?? NSApp?.mainWindow) -> AnnotationPDFView? {
-        guard let root = window?.contentView else { return nil }
-        return findPDFView(in: root)
+    static func activePDFView(in window: NSWindow? = nil) -> AnnotationPDFView? {
+        if let window {
+            guard let root = window.contentView else { return nil }
+            return findPDFView(in: root)
+        }
+        if let keyRoot = NSApp?.keyWindow?.contentView,
+           let match = findPDFView(in: keyRoot) {
+            return match
+        }
+        if let mainRoot = NSApp?.mainWindow?.contentView {
+            return findPDFView(in: mainRoot)
+        }
+        return nil
     }
 
     @MainActor

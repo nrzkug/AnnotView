@@ -197,6 +197,45 @@ struct CanvasSmoothMotionTests {
     }
 
     @Test @MainActor
+    func cancelViewportGlideFiresCancellationCallback() throws {
+        let (view, doc) = try Self.makePDFView(pageCount: 6)
+        view.reduceMotionOverride = false
+        let targetPage = try #require(doc.page(at: 3))
+
+        var cancelledCount = 0
+        view.onViewportGlideCancelled = {
+            cancelledCount += 1
+        }
+
+        view.glideToPageTop(targetPage)
+        #expect(view.isViewportGlideActive == true)
+
+        view.cancelViewportGlide()
+        #expect(view.isViewportGlideActive == false)
+        #expect(cancelledCount == 1)
+
+        // Calling cancel again when no glide is active should not re-fire.
+        view.cancelViewportGlide()
+        #expect(cancelledCount == 1)
+    }
+
+    @Test @MainActor
+    func cancelZoomAnimationRemovesGPUZoomAnimationUnconditionally() throws {
+        let (view, _) = try Self.makePDFView(pageCount: 4)
+        view.reduceMotionOverride = false
+        view.scaleFactor = 1.0
+
+        view.animatedZoomIn()
+        #expect(view.isZoomAnimationActive == false)
+
+        let clipLayer = view.documentView?.enclosingScrollView?.contentView.layer
+        #expect(clipLayer?.animation(forKey: "annotview.gpuZoom") != nil)
+
+        view.cancelZoomAnimation()
+        #expect(clipLayer?.animation(forKey: "annotview.gpuZoom") == nil)
+    }
+
+    @Test @MainActor
     func focusSearchSelectionGlidesAndSetsCurrentSelection() throws {
         let (view, doc) = try Self.makePDFView(pageCount: 6)
         view.reduceMotionOverride = false

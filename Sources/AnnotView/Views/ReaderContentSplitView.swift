@@ -303,7 +303,7 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
     }
 
     @discardableResult
-    private func applyInitialWidthsIfNeeded() -> Bool {
+    private func applyInitialWidthsIfNeeded(layoutIfNeeded: Bool = false) -> Bool {
         guard !didSetInitialWidths, view.window != nil else { return false }
         let totalWidth = splitView.bounds.width
         guard totalWidth > 0 else { return false }
@@ -318,13 +318,15 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
             let inspectorWidth = widthPersister.persistedWidth(forKey: SplitViewDefaultsKey.inspectorWidth, default: 360)
             splitView.setPosition(max(totalWidth - inspectorWidth, totalWidth * 0.5), ofDividerAt: 1)
         }
-        splitView.layoutSubtreeIfNeeded()
+        if layoutIfNeeded {
+            splitView.layoutSubtreeIfNeeded()
+        }
         return true
     }
 
     override func viewWillAppear() {
         super.viewWillAppear()
-        applyInitialWidthsIfNeeded()
+        applyInitialWidthsIfNeeded(layoutIfNeeded: true)
     }
 
     override func viewDidAppear() {
@@ -341,7 +343,7 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
         }
-        applyInitialWidthsIfNeeded()
+        applyInitialWidthsIfNeeded(layoutIfNeeded: true)
     }
 
     override func viewWillDisappear() {
@@ -359,7 +361,7 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
             host.autoresizingMask = [.width, .height]
             host.frame = contentView.bounds
         }
-        applyInitialWidthsIfNeeded()
+        applyInitialWidthsIfNeeded(layoutIfNeeded: false)
         guard let height = view.window?.contentView?.safeAreaInsets.top else { return }
         if reportedChromeHeight != height {
             reportedChromeHeight = height

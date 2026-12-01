@@ -153,26 +153,21 @@ struct PDFKitPageView: NSViewRepresentable {
         }
 
         let userChangedSelectedPage = context.coordinator.lastObservedPageIndex != selectedPageIndex
+        let needsJump = documentChanged || explicitPageNavigation || userChangedSelectedPage
         if !handledAnnotationNavigation,
            !handledSearchNavigation,
-           (explicitPageNavigation || userChangedSelectedPage || !view.isViewportGlideActive),
+           needsJump,
            let targetPage = document.page(at: selectedPageIndex) {
-            let currentPageIndex = view.currentPage.flatMap(document.validPageIndex(for:))
-            let needsJump = explicitPageNavigation
-                || userChangedSelectedPage
-                || currentPageIndex != selectedPageIndex
-            if needsJump {
-                context.coordinator.beginProgrammaticPageNavigation(to: selectedPageIndex)
-                if documentChanged {
-                    let topDestination = PDFDestination(
-                        page: targetPage,
-                        at: CGPoint(x: 0, y: targetPage.bounds(for: view.displayBox).maxY)
-                    )
-                    view.go(to: topDestination)
-                    context.coordinator.finishProgrammaticPageNavigation()
-                } else {
-                    view.glideToPageTop(targetPage)
-                }
+            context.coordinator.beginProgrammaticPageNavigation(to: selectedPageIndex)
+            if documentChanged {
+                let topDestination = PDFDestination(
+                    page: targetPage,
+                    at: CGPoint(x: 0, y: targetPage.bounds(for: view.displayBox).maxY)
+                )
+                view.go(to: topDestination)
+                context.coordinator.finishProgrammaticPageNavigation()
+            } else {
+                view.glideToPageTop(targetPage)
             }
         }
     }
@@ -238,6 +233,13 @@ struct PDFKitPageView: NSViewRepresentable {
                 } else {
                     self.syncObservedPage(from: view)
                 }
+            }
+            view.onViewportGlideCancelled = { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.pendingProgrammaticPageIndex = nil
+                self.clearPendingTask?.cancel()
+                self.clearPendingTask = nil
+                self.syncObservedPage(from: view)
             }
             observer = NotificationCenter.default.addObserver(
                 forName: .PDFViewPageChanged,

@@ -66,6 +66,67 @@ struct AppUndoAndCommandsTests {
     }
 
     @Test
+    func thumbnailSelectionTapTrackerSuppressesFreshSelectionMouseUp() {
+        let tracker = ThumbnailSelectionTapTracker()
+        #expect(tracker.consumeSuppressedTap(for: 2) == false)
+
+        tracker.recordSelectionChange(pageIndex: 2)
+        // First tap after mouseDown selection change is suppressed.
+        #expect(tracker.consumeSuppressedTap(for: 2) == true)
+        // Subsequent tap on the already-selected page is not suppressed.
+        #expect(tracker.consumeSuppressedTap(for: 2) == false)
+    }
+
+    @Test
+    func selectingAndNavigatingToAnnotationSyncsSelectedPageIndex() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sync-page-test-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        var mediaBox = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let data = NSMutableData()
+        let consumer = CGDataConsumer(data: data as CFMutableData)!
+        let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)!
+        for _ in 0..<5 {
+            context.beginPDFPage(nil)
+            context.endPDFPage()
+        }
+        context.closePDF()
+        try (data as Data).write(to: url)
+
+        let annotOnPage4 = Annotation(
+            kind: .note,
+            pageIndex: 4,
+            bounds: CGRect(x: 20, y: 20, width: 20, height: 20),
+            contents: "Page 5 note"
+        )
+        let annotOnPage1 = Annotation(
+            kind: .note,
+            pageIndex: 1,
+            bounds: CGRect(x: 20, y: 20, width: 20, height: 20),
+            contents: "Page 2 note"
+        )
+
+        struct StubParser: AnnotationParsing {
+            let items: [Annotation]
+            func annotations(in url: URL) async throws -> [Annotation] { items }
+        }
+
+        let manager = PDFDocumentManager(annotationParser: StubParser(items: [annotOnPage4, annotOnPage1]))
+        await manager.open(url: url)
+        #expect(manager.selectedPageIndex == 0)
+
+        manager.goTo(annotation: annotOnPage4)
+        #expect(manager.selectedPageIndex == 4)
+
+        manager.selectAnnotations([annotOnPage1.id])
+        #expect(manager.selectedPageIndex == 1)
+
+        manager.edit(annotation: annotOnPage4)
+        #expect(manager.selectedPageIndex == 4)
+    }
+
+    @Test
     func presentSearchIncrementsFocusRequestIDOnRepeatedCalls() {
         let suiteName = "AppUndoAndCommandsTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

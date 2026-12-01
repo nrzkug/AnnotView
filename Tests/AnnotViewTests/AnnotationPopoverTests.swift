@@ -363,6 +363,132 @@ struct AnnotationPopoverTests {
         #expect(coordinator.policyContext == .pinnedPreview)
     }
 
+    @Test
+    func preferredEdgeFlipsToMinXNearRightMarginAndDefaultsToMaxX() {
+        let hostBounds = CGRect(x: 0, y: 0, width: 900, height: 800)
+
+        // Left-side anchor has plenty of space to the right -> .maxX
+        let leftAnchor = CGRect(x: 80, y: 400, width: 24, height: 24)
+        #expect(AnnotationPopoverCoordinator.preferredEdge(for: leftAnchor, in: hostBounds) == .maxX)
+
+        // Right-margin sticky note would overflow hostBounds.maxX into the right sidebar -> .minX
+        let rightMarginAnchor = CGRect(x: 780, y: 400, width: 24, height: 24)
+        #expect(AnnotationPopoverCoordinator.preferredEdge(for: rightMarginAnchor, in: hostBounds) == .minX)
+
+        // Very narrow viewport where neither side has enough room -> stays .maxX
+        let narrowBounds = CGRect(x: 0, y: 0, width: 240, height: 800)
+        let narrowRightAnchor = CGRect(x: 200, y: 400, width: 24, height: 24)
+        #expect(AnnotationPopoverCoordinator.preferredEdge(for: narrowRightAnchor, in: narrowBounds) == .maxX)
+    }
+
+    @Test
+    func dismissPreviewIfDifferentClosesImmediatelyForRapidSwitching() async throws {
+        let pdfView = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 800))
+        let document = makeSinglePagePDF()
+        let page = try #require(document.page(at: 0))
+        pdfView.document = document
+
+        let first = Annotation(
+            kind: .note,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 500, width: 24, height: 24),
+            contents: "First rapid note",
+            author: "Reviewer"
+        )
+        let second = Annotation(
+            kind: .note,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 300, width: 24, height: 24),
+            contents: "Second rapid note",
+            author: "Reviewer"
+        )
+        pdfView.overlayAnnotations = [0: [first, second]]
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = pdfView
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        let coordinator = AnnotationPopoverCoordinator(hostView: pdfView)
+        defer { coordinator.reset() }
+
+        coordinator.handle(first, on: page, request: .sidebarNavigation)
+        #expect(coordinator.presentedAnnotationID == first.id)
+
+        // Rapid switch: dismissPreviewIfDifferent closes synchronously so presenting
+        // the next annotation immediately succeeds without waiting on a fade timer.
+        coordinator.dismissPreviewIfDifferent(from: second.id)
+        #expect(coordinator.presentedAnnotationID == nil)
+
+        coordinator.handle(second, on: page, request: .sidebarNavigation)
+        #expect(coordinator.presentedAnnotationID == second.id)
+        #expect(coordinator.policyContext == .pinnedPreview)
+    }
+
+    @Test
+    func repositionDismissesPreviewWhenAnchorScrollsOffScreen() async throws {
+        let data = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let consumer = CGDataConsumer(data: data as CFMutableData)!
+        let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)!
+        for _ in 0..<4 {
+            context.beginPDFPage(nil)
+            context.endPDFPage()
+        }
+        context.closePDF()
+        let document = try #require(PDFDocument(data: data as Data))
+
+        let pdfView = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 500))
+        pdfView.autoScales = false
+        pdfView.displayMode = .singlePageContinuous
+        pdfView.displayDirection = .vertical
+        pdfView.document = document
+        pdfView.scaleFactor = 1.0
+        pdfView.layoutDocumentView()
+        pdfView.layoutSubtreeIfNeeded()
+
+        let page0 = try #require(document.page(at: 0))
+        let page3 = try #require(document.page(at: 3))
+        let annotation = Annotation(
+            kind: .note,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 500, width: 24, height: 24),
+            contents: "Off-screen test",
+            author: "Reviewer"
+        )
+        pdfView.overlayAnnotations = [0: [annotation]]
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = pdfView
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        let coordinator = AnnotationPopoverCoordinator(hostView: pdfView)
+        defer { coordinator.reset() }
+
+        pdfView.go(to: page0)
+        coordinator.handle(annotation, on: page0, request: .documentClick)
+        #expect(coordinator.presentedAnnotationID == annotation.id)
+
+        // Jump to page 3 so page 0's annotation is off-screen, then reposition.
+        pdfView.go(to: page3)
+        coordinator.reposition()
+        #expect(coordinator.presentedAnnotationID == nil)
+        #expect(coordinator.policyContext == .none)
+    }
+
     private func makeSinglePagePDF() -> PDFDocument {
         let data = NSMutableData()
         var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)

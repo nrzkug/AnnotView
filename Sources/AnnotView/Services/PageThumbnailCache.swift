@@ -36,25 +36,46 @@ actor PDFPageRasterizer {
     private var idleDocuments: [DocumentBox] = []
     private var cachedURL: (raw: URL, canonical: URL)?
     private var poolGeneration: UInt64 = 0
+    private var lastResetGeneration: UInt64 = 0
 
     init(maxConcurrency: Int = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))) {
         self.maxConcurrency = max(1, maxConcurrency)
     }
 
-    func reset() {
+    func reset(generation: UInt64? = nil) {
+        if let generation {
+            guard generation > lastResetGeneration else { return }
+            lastResetGeneration = generation
+        }
         poolGeneration &+= 1
         idleDocuments.removeAll()
         cachedURL = nil
     }
 
+    private func syncResetGeneration(_ resetGeneration: UInt64) {
+        if resetGeneration > lastResetGeneration {
+            lastResetGeneration = resetGeneration
+            poolGeneration &+= 1
+            idleDocuments.removeAll()
+            cachedURL = nil
+        }
+    }
+
     func render(
         descriptor: RenderDescriptor,
         annotations: [Annotation],
-        documentURL: URL
+        documentURL: URL,
+        resetGeneration: UInt64 = 0
     ) async -> RenderedBitmap? {
         guard !Task.isCancelled else { return nil }
+        if resetGeneration < lastResetGeneration {
+            return nil
+        }
+        syncResetGeneration(resetGeneration)
 
-        let lease = await acquireLease(for: documentURL)
+        guard let lease = await acquireLease(for: documentURL, resetGeneration: resetGeneration) else {
+            return nil
+        }
         guard !Task.isCancelled else {
             releaseLease(lease)
             return nil
@@ -88,12 +109,20 @@ actor PDFPageRasterizer {
         return resolved
     }
 
-    private func acquireLease(for url: URL) async -> WorkerLease {
+    private func acquireLease(for url: URL, resetGeneration: UInt64) async -> WorkerLease? {
         while activeWorkers >= maxConcurrency {
             await withCheckedContinuation { continuation in
                 waiters.append(continuation)
             }
         }
+        if resetGeneration < lastResetGeneration {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.resume()
+            }
+            return nil
+        }
+        syncResetGeneration(resetGeneration)
         activeWorkers += 1
         let canonical = canonicalURL(for: url)
         let box: DocumentBox?
@@ -286,7 +315,8 @@ final class PageThumbnailCache {
                let bitmap = await self?.rasterizer.render(
                    descriptor: descriptor,
                    annotations: annotations,
-                   documentURL: documentURL
+                   documentURL: documentURL,
+                   resetGeneration: currentGeneration
                ) {
                 guard !Task.isCancelled,
                       let self,
@@ -306,6 +336,7 @@ final class PageThumbnailCache {
                   (self.pageGenerations[pageIndex] ?? 0) == currentPageGeneration else {
                 return nil
             }
+            PDFKitDocumentBuilder.preparePage(page)
             let baseImage = page.thumbnail(of: logicalSize, for: .cropBox)
             let image = annotations.isEmpty
                 ? baseImage
@@ -333,6 +364,7 @@ final class PageThumbnailCache {
         let boxWidth = isRotated ? pageBounds.height : pageBounds.width
         let boxHeight = isRotated ? pageBounds.width : pageBounds.height
         let size = CGSize(width: boxWidth * scale, height: boxHeight * scale)
+        PDFKitDocumentBuilder.preparePage(page)
         let baseImage = page.thumbnail(of: size, for: .cropBox)
         let image = annotations.isEmpty
             ? baseImage
@@ -372,8 +404,9 @@ final class PageThumbnailCache {
 
     func reset() {
         invalidateAll()
+        let currentGeneration = generation
         Task {
-            await rasterizer.reset()
+            await rasterizer.reset(generation: currentGeneration)
         }
     }
 

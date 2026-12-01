@@ -20,19 +20,27 @@ enum AnnotationMarkedTextExtractor {
 
     private actor DocumentCache {
         static let shared = DocumentCache()
-        private var cached: (url: URL, document: PDFDocument)?
+        private var cached: (url: URL, signature: DocumentFileWatcher.Signature, document: PDFDocument)?
 
         func extract(requests: [Request], documentURL: URL) -> [Result] {
             guard !Task.isCancelled else { return [] }
+            let currentSignature = DocumentFileWatcher.Signature.current(for: documentURL)
             let pdfDocument: PDFDocument
-            if let cached, cached.url == documentURL {
+            if let cached,
+               let currentSignature,
+               cached.url == documentURL,
+               cached.signature == currentSignature {
                 pdfDocument = cached.document
             } else {
                 guard let opened = PDFDocument(url: documentURL) else {
                     cached = nil
                     return []
                 }
-                cached = (url: documentURL, document: opened)
+                if let currentSignature {
+                    cached = (url: documentURL, signature: currentSignature, document: opened)
+                } else {
+                    cached = nil
+                }
                 pdfDocument = opened
             }
 

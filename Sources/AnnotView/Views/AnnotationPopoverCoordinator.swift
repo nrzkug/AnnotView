@@ -139,7 +139,7 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
               active.annotationID != targetAnnotationID,
               case .preview = active.kind else { return }
         pendingShow = nil
-        closeCurrentPopover(animated: true, commitPendingEdit: true)
+        closeCurrentPopover(animated: false, commitPendingEdit: true)
     }
 
     func popoverWillClose(_ notification: Notification) {
@@ -365,7 +365,11 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             context.allowsImplicitAnimation = false
             popover.contentSize = target
         }
-        popover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
+        popover.show(
+            relativeTo: anchor,
+            of: hostView,
+            preferredEdge: Self.preferredEdge(for: anchor, in: hostView)
+        )
         applyOpaqueCardStyle(to: popover)
         popover.animates = restoreAnimates
         monitorClicksInsidePopover()
@@ -501,7 +505,11 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
         // Let AppKit drive the entrance natively (instead of showing at alpha 1
         // and snapping to 0 afterwards, which flashes a frame before fading in).
         newPopover.animates = !reduceMotion
-        newPopover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
+        newPopover.show(
+            relativeTo: anchor,
+            of: hostView,
+            preferredEdge: Self.preferredEdge(for: anchor, in: hostView)
+        )
         applyOpaqueCardStyle(to: newPopover)
 
         popover = newPopover
@@ -581,6 +589,20 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             && abs(lhs.size.height - rhs.size.height) < 0.25
     }
 
+    /// Chooses `.minX` when opening to the right would push the popover over
+    /// the right annotations sidebar and there is enough room on the left.
+    static func preferredEdge(for anchor: CGRect, in hostBounds: CGRect) -> NSRectEdge {
+        if anchor.maxX + AnnotationPopoverView.width + 24 > hostBounds.maxX,
+           anchor.minX >= AnnotationPopoverView.width + 16 {
+            return .minX
+        }
+        return .maxX
+    }
+
+    static func preferredEdge(for anchor: CGRect, in hostView: AnnotationPDFView) -> NSRectEdge {
+        preferredEdge(for: anchor, in: hostView.bounds)
+    }
+
     /// Keep an open preview or editor attached to its annotation as PDFKit scrolls or zooms.
     func reposition() {
         guard let popover, popover.isShown,
@@ -593,7 +615,13 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             inBounds: hostView.bounds,
             topContentInset: hostView.topContentInset,
             isFlipped: hostView.isFlipped
-        ) else { return }
+        ) else {
+            if case .preview = activePopover?.kind {
+                pendingShow = nil
+                closeCurrentPopover(animated: false, commitPendingEdit: true)
+            }
+            return
+        }
         if let lastAnchor = lastPositionedAnchor,
            Self.anchorsApproximatelyEqual(lastAnchor, anchor) {
             return
@@ -601,7 +629,11 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
         lastPositionedAnchor = anchor
         let restoreAnimates = !ReaderMotion.systemReduceMotion
         popover.animates = false
-        popover.show(relativeTo: anchor, of: hostView, preferredEdge: .maxX)
+        popover.show(
+            relativeTo: anchor,
+            of: hostView,
+            preferredEdge: Self.preferredEdge(for: anchor, in: hostView)
+        )
         popover.animates = restoreAnimates
     }
 
@@ -691,13 +723,17 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             context.allowsImplicitAnimation = true
             window.animator().alphaValue = 0
         } completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                closingPopover.close()
-                guard let self else { return }
-                if self.fadingPopover === closingPopover {
-                    self.fadingPopover = nil
+            // Dispatch on the next main runloop turn outside CoreAnimation's
+            // commit phase to avoid NSCGSTransactionCreatedDuringCommitError.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    closingPopover.close()
+                    guard let self else { return }
+                    if self.fadingPopover === closingPopover {
+                        self.fadingPopover = nil
+                    }
+                    self.schedulePendingShowFlush()
                 }
-                self.schedulePendingShowFlush()
             }
         }
     }

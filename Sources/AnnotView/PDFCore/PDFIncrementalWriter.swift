@@ -158,12 +158,13 @@ final class PDFIncrementalWriter {
     /// O(1) lookup of an annotation dictionary by object number without scanning all pages.
     /// Verifies the object exists and is a dictionary with `/Subtype` (or `/Type /Annot`).
     func findAnnotationDirect(objNum: Int) -> (objNum: Int, genNum: Int, dict: [String: PDFObject])? {
-        guard objNum > 0,
-              let dict = currentObject(number: objNum, generation: 0)?.dictValue,
+        guard objNum > 0 else { return nil }
+        let genNum = updatedObjects[objNum]?.genNum ?? store.generationNumber(forObjNum: objNum)
+        guard let dict = currentObject(number: objNum, generation: genNum)?.dictValue,
               dict["Subtype"] != nil || dict["Type"]?.nameValue == "Annot" else {
             return nil
         }
-        return (objNum: objNum, genNum: 0, dict: dict)
+        return (objNum: objNum, genNum: genNum, dict: dict)
     }
 
     /// Resolves an annotation and its owning page in O(1) via its `/P` reference when available,

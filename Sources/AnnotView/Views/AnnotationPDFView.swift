@@ -97,6 +97,8 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     private var mouseTrackingArea: NSTrackingArea?
     private weak var observedClipView: NSClipView?
     private var scrollObserver: NSObjectProtocol?
+    private var liveScrollObserver: NSObjectProtocol?
+    private var endLiveScrollObserver: NSObjectProtocol?
     private var lastTextProbe: (pageID: ObjectIdentifier, pagePoint: CGPoint, isOverText: Bool, timestamp: CFTimeInterval)?
     private var dragState: (annotation: Annotation, page: PDFPage, startViewPoint: CGPoint, startBounds: CGRect, didMove: Bool)?
     private var pendingMarkupClick: (annotation: Annotation, page: PDFPage, startViewPoint: CGPoint)?
@@ -118,6 +120,8 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
 
     /// Called once a programmatic viewport glide settles at its target.
     var onViewportGlideSettled: (@MainActor () -> Void)?
+    /// Called when an active programmatic viewport glide is cancelled before settling.
+    var onViewportGlideCancelled: (@MainActor () -> Void)?
 
     private var viewportGlide: CriticallyDampedGlide?
     private var viewportGlideStartTime: CFTimeInterval = 0
@@ -271,25 +275,24 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         cancelViewportGlide()
         cancelZoomAnimation()
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+        if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver) }
+        if let endLiveScrollObserver { NotificationCenter.default.removeObserver(endLiveScrollObserver) }
         scrollObserver = nil
+        liveScrollObserver = nil
+        endLiveScrollObserver = nil
         observedClipView = nil
     }
 
     func observeDocumentScrolling() {
-        guard let clipView = documentView?.enclosingScrollView?.contentView,
-              observedClipView !== clipView else { return }
+        guard let scrollView = documentView?.enclosingScrollView else { return }
+        let clipView = scrollView.contentView
+        guard observedClipView !== clipView else { return }
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
+        if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver) }
+        if let endLiveScrollObserver { NotificationCenter.default.removeObserver(endLiveScrollObserver) }
         observedClipView = clipView
         clipView.postsBoundsChangedNotifications = true
-        scrollObserver = NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification,
-            object: clipView,
-            queue: .main
-        ) { [weak self] _ in
-            // PDFKit updates the clip view before this notification. Re-showing
-            // an already-visible popover updates its anchor without recreating
-            // the preview or losing its pinned/editor state. Avoid Task churn
-            // on every scroll frame when no popover is visible.
+        let handleScroll: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self,
                       !self.isViewportGlideActive,
@@ -297,6 +300,24 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
                 self.popoverCoordinator.reposition()
             }
         }
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clipView,
+            queue: .main,
+            using: handleScroll
+        )
+        liveScrollObserver = NotificationCenter.default.addObserver(
+            forName: NSScrollView.didLiveScrollNotification,
+            object: scrollView,
+            queue: .main,
+            using: handleScroll
+        )
+        endLiveScrollObserver = NotificationCenter.default.addObserver(
+            forName: NSScrollView.didEndLiveScrollNotification,
+            object: scrollView,
+            queue: .main,
+            using: handleScroll
+        )
     }
 
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
@@ -419,6 +440,9 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     override func scrollWheel(with event: NSEvent) {
         cancelViewportGlide()
         super.scrollWheel(with: event)
+        if popoverCoordinator.presentedAnnotationID != nil {
+            popoverCoordinator.reposition()
+        }
     }
 
     override func magnify(with event: NSEvent) {
@@ -967,18 +991,19 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         }
         let elapsed = max(0, now - viewportGlideStartTime)
         let sample = glide.sample(at: elapsed)
-        applyScrollOrigin(
-            constrainedScrollOrigin(sample.point),
-            reflectScrollers: sample.isFinished
-        )
+        let targetOrigin = constrainedScrollOrigin(sample.point)
 
         if sample.isFinished {
             let completion = viewportGlideCompletion
             stopViewportGlideTimers()
             viewportGlide = nil
             viewportGlideCompletion = nil
+            applyScrollOrigin(targetOrigin, reflectScrollers: true)
+            popoverCoordinator.reposition()
             completion?()
             onViewportGlideSettled?()
+        } else {
+            applyScrollOrigin(targetOrigin, reflectScrollers: false)
         }
     }
 
@@ -992,6 +1017,8 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         if let scrollView = documentView?.enclosingScrollView {
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
+        popoverCoordinator.reposition()
+        onViewportGlideCancelled?()
     }
 
     private func startViewportGlideDriverIfNeeded() {
@@ -1049,6 +1076,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             applyScrollOrigin(targetOrigin)
         }
         completion()
+        onViewportGlideSettled?()
     }
 
     /// Smoothly glides the viewport to the top of `page` (used for thumbnail/outline jumps).
@@ -1066,6 +1094,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         )
         go(to: topDestination)
         completion()
+        onViewportGlideSettled?()
     }
 
     /// Scrolls the PDF so the active search match is centered in the viewport
@@ -1194,6 +1223,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
                 pagePoint: anchorPagePoint,
                 fallbackNormalizedCenter: fallbackNormalizedCenter
             )
+            popoverCoordinator.reposition()
             return
         }
 
@@ -1210,12 +1240,13 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             pagePoint: anchorPagePoint,
             fallbackNormalizedCenter: fallbackNormalizedCenter
         )
+        popoverCoordinator.reposition()
 
         guard let clipView = documentView?.enclosingScrollView?.contentView else { return }
         clipView.wantsLayer = true
         guard let layer = clipView.layer else { return }
 
-        let center = CGPoint(x: clipView.bounds.midX, y: clipView.bounds.midY)
+        let center = CGPoint(x: clipView.bounds.width / 2, y: clipView.bounds.height / 2)
         var startTransform = CATransform3DIdentity
         startTransform = CATransform3DTranslate(startTransform, center.x, center.y, 0)
         startTransform = CATransform3DScale(startTransform, fromRatio, fromRatio, 1)
@@ -1261,6 +1292,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     }
 
     func cancelZoomAnimation() {
+        documentView?.enclosingScrollView?.contentView.layer?.removeAnimation(forKey: "annotview.gpuZoom")
         guard zoomAnimation != nil || zoomDisplayLink != nil || zoomFallbackTimer != nil else { return }
         stopZoomTimers()
         zoomAnimation = nil

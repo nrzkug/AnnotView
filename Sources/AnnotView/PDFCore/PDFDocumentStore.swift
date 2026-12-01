@@ -328,6 +328,20 @@ final class PDFDocumentStore: @unchecked Sendable {
 
     // MARK: - Public Object Access
 
+    /// Returns the generation number recorded in the xref table for `objNum`
+    /// (0 for compressed or absent entries).
+    func generationNumber(forObjNum objNum: Int) -> Int {
+        guard let entry = xrefTable[objNum] else { return 0 }
+        switch entry {
+        case .inUse(_, let genNum):
+            return genNum
+        case .free(_, let genNum):
+            return genNum
+        case .compressed:
+            return 0
+        }
+    }
+
     func object(number objNum: Int, generation genNum: Int = 0) -> PDFObject? {
         guard objNum > 0 else { return nil }
         lock.lock()

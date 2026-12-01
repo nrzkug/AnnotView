@@ -286,6 +286,11 @@ final class PDFDocumentManager {
         annotationsByPage[pageIndex] ?? []
     }
 
+    private func syncSelectedPageIndex(to pageIndex: Int) {
+        guard let document, pageIndex >= 0, pageIndex < document.pageCount else { return }
+        selectedPageIndex = pageIndex
+    }
+
     func goTo(annotation: Annotation, preservingMultipleSelection: Bool = false) {
         focusedAnnotation = annotation
         annotationPresentationRequest = .sidebarNavigation
@@ -295,6 +300,7 @@ final class PDFDocumentManager {
         } else {
             selectedAnnotationIDs = [annotation.id]
         }
+        syncSelectedPageIndex(to: annotation.pageIndex)
         annotationNavigationID += 1
     }
 
@@ -329,6 +335,7 @@ final class PDFDocumentManager {
         focusedAnnotation = annotation
         annotationPresentationRequest = .sidebarNavigation
         selectedAnnotationID = nextID
+        syncSelectedPageIndex(to: annotation.pageIndex)
         annotationNavigationID += 1
     }
 
@@ -337,6 +344,7 @@ final class PDFDocumentManager {
         annotationPresentationRequest = .explicitEdit
         selectedAnnotationID = annotation.id
         selectedAnnotationIDs = [annotation.id]
+        syncSelectedPageIndex(to: annotation.pageIndex)
         annotationNavigationID += 1
     }
 
