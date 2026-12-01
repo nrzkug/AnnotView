@@ -116,7 +116,7 @@ actor PDFDocumentStoreCache {
     }
 
     private var totalCachedBytes: Int {
-        entries.values.reduce(0) { $0 + $1.store.rawData.count }
+        entries.values.reduce(0) { $0 + $1.store.byteCount }
     }
 
     private func remove(_ key: String) {

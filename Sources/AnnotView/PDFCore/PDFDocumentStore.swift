@@ -27,7 +27,21 @@ private enum PDFXRefEntry: Sendable {
 /// Supports classic xref tables, `/Prev` chains, hybrid `/XRefStm`, PDF 1.5+ `/Type /XRef` streams,
 /// compressed `/Type /ObjStm` object streams, fallback xref repair, and transparent decryption via `PDFSecurityHandler`.
 final class PDFDocumentStore: @unchecked Sendable {
-    let rawData: Data
+    /// Contiguous PDF bytes. For single-segment stores this is O(1) zero-copy;
+    /// for incrementally appended stores this materializes the concatenated buffer on demand.
+    var rawData: Data {
+        if segments.count == 1 {
+            return segments[0]
+        }
+        var combined = Data(capacity: byteCount)
+        for segment in segments {
+            combined.append(segment)
+        }
+        return combined
+    }
+
+    let byteCount: Int
+    let lastByte: UInt8?
     let pdfHeaderOffset: Int
     let trailer: [String: PDFObject]
     let maxObjectNumber: Int
@@ -36,11 +50,15 @@ final class PDFDocumentStore: @unchecked Sendable {
     let securityHandler: PDFSecurityHandler?
     let encryptObjNum: Int?
 
+    private let segments: [Data]
+    private let segmentStartOffsets: [Int]
     private let xrefTable: [Int: PDFXRefEntry]
     private let lock = NSRecursiveLock()
     private var objectCache: [Int: PDFObject] = [:]
     private var objStmCache: [Int: [Int: PDFObject]] = [:]
     private var cachedPages: [PDFPageRecord]?
+    private var cachedPageIndexByObjNum: [Int: Int] = [:]
+    private var cachedPageTreeNodeObjNums: Set<Int> = []
     private var resolvingObjects: Set<Int> = []
 
     convenience init(url: URL, password: String = "") throws {
@@ -49,7 +67,10 @@ final class PDFDocumentStore: @unchecked Sendable {
     }
 
     init(data: Data, password: String = "") throws {
-        self.rawData = data
+        self.segments = [data]
+        self.segmentStartOffsets = [0]
+        self.byteCount = data.count
+        self.lastByte = data.last
 
         // 1. Locate %PDF- header (allow leading garbage)
         let headerNeedle: [UInt8] = Array("%PDF-".utf8)
@@ -155,27 +176,27 @@ final class PDFDocumentStore: @unchecked Sendable {
     }
 
     /// Incrementally constructs a new `PDFDocumentStore` by parsing only the newly
-    /// appended xref section in `suffix` and reusing untouched xref/object caches from `base`.
+    /// appended xref section in `suffix` and reusing untouched segments, xref, object, and page caches from `base`
+    /// without copying `base`'s PDF bytes.
     init?(appending suffix: Data, to base: PDFDocumentStore) {
         guard !suffix.isEmpty else { return nil }
-        var combined = Data(capacity: base.rawData.count + suffix.count)
-        combined.append(base.rawData)
-        combined.append(suffix)
-
-        guard let newStartXRef = Self.findStartXRef(in: suffix) ?? Self.findStartXRef(in: combined) else {
+        guard let newStartXRef = Self.findStartXRef(in: suffix) else {
             return nil
         }
 
+        let baseByteCount = base.byteCount
+        let totalByteCount = baseByteCount + suffix.count
         let filePos = base.pdfHeaderOffset + newStartXRef
-        guard filePos >= base.rawData.count, filePos < combined.count else {
+        guard filePos >= baseByteCount, filePos < totalByteCount else {
             return nil
         }
+        let localXRefPos = filePos - baseByteCount
 
         var sectionEntries: [Int: PDFXRefEntry] = [:]
         var sectionTrailer: [String: PDFObject] = [:]
         var sectionUsesXRefStreams = base.usesXRefStreams
 
-        var lexer = PDFLexer(data: combined, offset: filePos)
+        var lexer = PDFLexer(data: suffix, offset: localXRefPos)
         lexer.skipWhitespaceAndComments()
         let savedPos = lexer.position
         let firstToken = lexer.readToken()
@@ -188,9 +209,8 @@ final class PDFDocumentStore: @unchecked Sendable {
         } else {
             lexer.position = savedPos
             guard Self.parseXRefStreamSection(
-                in: combined,
-                headerOffset: base.pdfHeaderOffset,
-                offset: newStartXRef,
+                in: suffix,
+                filePos: localXRefPos,
                 entries: &sectionEntries,
                 trailer: &sectionTrailer
             ) else {
@@ -200,8 +220,12 @@ final class PDFDocumentStore: @unchecked Sendable {
         }
 
         var mergedXRef = base.xrefTable
+        var maxSectionObjNum = 0
         for (objNum, entry) in sectionEntries {
             mergedXRef[objNum] = entry
+            if objNum > maxSectionObjNum {
+                maxSectionObjNum = objNum
+            }
         }
 
         var mergedTrailer = base.trailer
@@ -209,7 +233,15 @@ final class PDFDocumentStore: @unchecked Sendable {
             mergedTrailer[k] = v
         }
 
-        self.rawData = combined
+        var nextSegments = base.segments
+        nextSegments.append(suffix)
+        var nextOffsets = base.segmentStartOffsets
+        nextOffsets.append(baseByteCount)
+
+        self.segments = nextSegments
+        self.segmentStartOffsets = nextOffsets
+        self.byteCount = totalByteCount
+        self.lastByte = suffix.last ?? base.lastByte
         self.pdfHeaderOffset = base.pdfHeaderOffset
         self.xrefTable = mergedXRef
         self.trailer = mergedTrailer
@@ -218,13 +250,15 @@ final class PDFDocumentStore: @unchecked Sendable {
         self.securityHandler = base.securityHandler
         self.encryptObjNum = base.encryptObjNum
 
-        let maxXRefKey = mergedXRef.keys.max() ?? base.maxObjectNumber
         let trailerSizeMax = max(0, (mergedTrailer["Size"]?.intValue ?? 0) - 1)
-        self.maxObjectNumber = max(base.maxObjectNumber, max(maxXRefKey, trailerSizeMax))
+        self.maxObjectNumber = max(base.maxObjectNumber, max(maxSectionObjNum, trailerSizeMax))
 
         base.lock.lock()
         var nextObjectCache = base.objectCache
         var nextObjStmCache = base.objStmCache
+        let basePages = base.cachedPages
+        let basePageIndexByObjNum = base.cachedPageIndexByObjNum
+        let basePageTreeNodeObjNums = base.cachedPageTreeNodeObjNums
         base.lock.unlock()
 
         for objNum in sectionEntries.keys {
@@ -233,6 +267,63 @@ final class PDFDocumentStore: @unchecked Sendable {
         }
         self.objectCache = nextObjectCache
         self.objStmCache = nextObjStmCache
+
+        // Preserve cachedPages when the page tree structure (/Pages nodes) wasn't modified;
+        // refresh only the individual PDFPageRecord(s) whose page dict was updated.
+        if var preservedPages = basePages {
+            let treeModified = sectionEntries.keys.contains { basePageTreeNodeObjNums.contains($0) }
+            if !treeModified {
+                var valid = true
+                for objNum in sectionEntries.keys {
+                    guard let pageIndex = basePageIndexByObjNum[objNum] else { continue }
+                    let oldRecord = preservedPages[pageIndex]
+                    if let updatedDict = self.object(number: objNum, generation: oldRecord.pageGenNum)?.dictValue {
+                        preservedPages[pageIndex] = PDFPageRecord(
+                            pageIndex: oldRecord.pageIndex,
+                            pageObjNum: oldRecord.pageObjNum,
+                            pageGenNum: oldRecord.pageGenNum,
+                            pageDict: updatedDict,
+                            mediaBox: self.resolveRect(updatedDict["MediaBox"]) ?? oldRecord.mediaBox,
+                            cropBox: self.resolveRect(updatedDict["CropBox"]) ?? oldRecord.cropBox,
+                            rotation: self.resolve(updatedDict["Rotate"])?.intValue.map { rot in
+                                let normalized = ((rot % 360) + 360) % 360
+                                return (normalized / 90) * 90
+                            } ?? oldRecord.rotation
+                        )
+                    } else {
+                        valid = false
+                        break
+                    }
+                }
+                if valid {
+                    self.cachedPages = preservedPages
+                    self.cachedPageIndexByObjNum = basePageIndexByObjNum
+                    self.cachedPageTreeNodeObjNums = basePageTreeNodeObjNums
+                }
+            }
+        }
+    }
+
+    /// Locates the segment containing `filePos` and returns its backing `Data` and segment-local offset.
+    @inline(__always)
+    private func segmentLocation(for filePos: Int) -> (data: Data, localOffset: Int)? {
+        guard filePos >= 0 && filePos < byteCount else { return nil }
+        let segCount = segments.count
+        if segCount == 1 {
+            return (segments[0], filePos)
+        }
+        // Binary search for the largest startOffset <= filePos
+        var lo = 0
+        var hi = segCount - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1
+            if segmentStartOffsets[mid] <= filePos {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return (segments[lo], filePos - segmentStartOffsets[lo])
     }
 
     // MARK: - Public Object Access
@@ -262,10 +353,10 @@ final class PDFDocumentStore: @unchecked Sendable {
 
         case .inUse(let offset, let entryGen):
             let filePos = pdfHeaderOffset + offset
-            guard filePos >= 0 && filePos < rawData.count else {
+            guard let loc = segmentLocation(for: filePos) else {
                 return nil
             }
-            var lexer = PDFLexer(data: rawData, offset: filePos)
+            var lexer = PDFLexer(data: loc.data, offset: loc.localOffset)
             let parsed = lexer.parseIndirectObject { [weak self] lengthObj in
                 guard let self else { return nil }
                 return self.resolve(lengthObj)?.intValue
@@ -286,8 +377,14 @@ final class PDFDocumentStore: @unchecked Sendable {
     }
 
     func resolve(_ object: PDFObject?) -> PDFObject? {
-        var current = object
-        var visited: Set<Int> = []
+        guard case .indirectRef(let firstObjNum, let firstGenNum) = object else {
+            return object
+        }
+        var current = self.object(number: firstObjNum, generation: firstGenNum)
+        guard case .indirectRef = current else {
+            return current
+        }
+        var visited: Set<Int> = [firstObjNum]
         while case .indirectRef(let objNum, let genNum) = current {
             guard !visited.contains(objNum) else { return nil }
             visited.insert(objNum)
@@ -329,6 +426,8 @@ final class PDFDocumentStore: @unchecked Sendable {
         lock.unlock()
 
         var records: [PDFPageRecord] = []
+        var pageIndexByObjNum: [Int: Int] = [:]
+        var treeNodeObjNums: Set<Int> = []
         if let rootDict = catalog(), let pagesRef = rootDict["Pages"] {
             var visited: Set<Int> = []
             walkPageTree(
@@ -337,14 +436,28 @@ final class PDFDocumentStore: @unchecked Sendable {
                 inheritedCropBox: nil,
                 inheritedRotation: 0,
                 visited: &visited,
+                treeNodeObjNums: &treeNodeObjNums,
+                pageIndexByObjNum: &pageIndexByObjNum,
                 into: &records
             )
         }
 
         lock.lock()
         cachedPages = records
+        cachedPageIndexByObjNum = pageIndexByObjNum
+        cachedPageTreeNodeObjNums = treeNodeObjNums
         lock.unlock()
         return records
+    }
+
+    /// O(1) lookup of a `PDFPageRecord` by its indirect object number.
+    func page(forObjNum objNum: Int) -> PDFPageRecord? {
+        let allPages = pages()
+        lock.lock()
+        let index = cachedPageIndexByObjNum[objNum]
+        lock.unlock()
+        guard let index, allPages.indices.contains(index) else { return nil }
+        return allPages[index]
     }
 
     private func walkPageTree(
@@ -353,6 +466,8 @@ final class PDFDocumentStore: @unchecked Sendable {
         inheritedCropBox: CGRect?,
         inheritedRotation: Int,
         visited: inout Set<Int>,
+        treeNodeObjNums: inout Set<Int>,
+        pageIndexByObjNum: inout [Int: Int],
         into records: inout [PDFPageRecord]
     ) {
         let objNum: Int
@@ -375,6 +490,9 @@ final class PDFDocumentStore: @unchecked Sendable {
 
         let nodeType = resolve(nodeDict["Type"])?.nameValue
         if nodeType == "Pages" || (nodeType != "Page" && nodeDict["Kids"] != nil) {
+            if objNum > 0 {
+                treeNodeObjNums.insert(objNum)
+            }
             if let kids = resolve(nodeDict["Kids"])?.arrayValue {
                 for kid in kids {
                     walkPageTree(
@@ -383,6 +501,8 @@ final class PDFDocumentStore: @unchecked Sendable {
                         inheritedCropBox: cropBox,
                         inheritedRotation: rotation,
                         visited: &visited,
+                        treeNodeObjNums: &treeNodeObjNums,
+                        pageIndexByObjNum: &pageIndexByObjNum,
                         into: &records
                     )
                 }
@@ -392,9 +512,13 @@ final class PDFDocumentStore: @unchecked Sendable {
             let finalCropBox = cropBox ?? finalMediaBox
             let normalizedRot = ((rotation % 360) + 360) % 360
             let snappedRot = (normalizedRot / 90) * 90
+            let pageIndex = records.count
+            if objNum > 0 {
+                pageIndexByObjNum[objNum] = pageIndex
+            }
             records.append(
                 PDFPageRecord(
-                    pageIndex: records.count,
+                    pageIndex: pageIndex,
                     pageObjNum: objNum,
                     pageGenNum: genNum,
                     pageDict: nodeDict,
@@ -677,16 +801,16 @@ final class PDFDocumentStore: @unchecked Sendable {
             for i in 0..<count {
                 guard let field1 = lexer.readInt(),
                       let field2 = lexer.readInt(),
-                      let flag = lexer.readToken()
+                      let flagByte = lexer.readSingleByteToken()
                 else {
                     return false
                 }
                 let objNum = startObj + i
-                if flag == "n" {
+                if flagByte == 0x6E { // 'n'
                     if entries[objNum] == nil {
                         entries[objNum] = .inUse(offset: field1, genNum: field2)
                     }
-                } else if flag == "f" {
+                } else if flagByte == 0x66 { // 'f'
                     if entries[objNum] == nil {
                         entries[objNum] = .free(nextFree: field1, genNum: field2)
                     }
@@ -703,7 +827,20 @@ final class PDFDocumentStore: @unchecked Sendable {
         entries: inout [Int: PDFXRefEntry],
         trailer: inout [String: PDFObject]
     ) -> Bool {
-        let filePos = headerOffset + offset
+        parseXRefStreamSection(
+            in: data,
+            filePos: headerOffset + offset,
+            entries: &entries,
+            trailer: &trailer
+        )
+    }
+
+    private static func parseXRefStreamSection(
+        in data: Data,
+        filePos: Int,
+        entries: inout [Int: PDFXRefEntry],
+        trailer: inout [String: PDFObject]
+    ) -> Bool {
         guard filePos >= 0 && filePos < data.count else { return false }
 
         var lexer = PDFLexer(data: data, offset: filePos)
@@ -742,39 +879,42 @@ final class PDFDocumentStore: @unchecked Sendable {
             indexRanges.append((0, size))
         }
 
-        let bytes = Array(decoded)
-        var cursor = 0
+        decoded.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let byteCount = bytes.count
+            var cursor = 0
 
-        func readBEInt(_ width: Int) -> Int {
-            guard width > 0 else { return 0 }
-            var val = 0
-            for _ in 0..<width {
-                if cursor < bytes.count {
-                    val = (val << 8) | Int(bytes[cursor])
-                    cursor += 1
+            func readBEInt(_ width: Int) -> Int {
+                guard width > 0 else { return 0 }
+                var val = 0
+                for _ in 0..<width {
+                    if cursor < byteCount {
+                        val = (val << 8) | Int(bytes[cursor])
+                        cursor += 1
+                    }
                 }
+                return val
             }
-            return val
-        }
 
-        for range in indexRanges {
-            for i in 0..<range.count {
-                guard cursor + entrySize <= bytes.count else { break }
-                let type = (w0 == 0) ? 1 : readBEInt(w0)
-                let f2 = readBEInt(w1)
-                let f3 = readBEInt(w2)
-                let objNum = range.start + i
-                guard entries[objNum] == nil else { continue }
+            for range in indexRanges {
+                for i in 0..<range.count {
+                    guard cursor + entrySize <= byteCount else { break }
+                    let type = (w0 == 0) ? 1 : readBEInt(w0)
+                    let f2 = readBEInt(w1)
+                    let f3 = readBEInt(w2)
+                    let objNum = range.start + i
+                    guard entries[objNum] == nil else { continue }
 
-                switch type {
-                case 0:
-                    entries[objNum] = .free(nextFree: f2, genNum: f3)
-                case 1:
-                    entries[objNum] = .inUse(offset: f2, genNum: f3)
-                case 2:
-                    entries[objNum] = .compressed(objStmNum: f2, index: f3)
-                default:
-                    break
+                    switch type {
+                    case 0:
+                        entries[objNum] = .free(nextFree: f2, genNum: f3)
+                    case 1:
+                        entries[objNum] = .inUse(offset: f2, genNum: f3)
+                    case 2:
+                        entries[objNum] = .compressed(objStmNum: f2, index: f3)
+                    default:
+                        break
+                    }
                 }
             }
         }
@@ -797,60 +937,63 @@ final class PDFDocumentStore: @unchecked Sendable {
         xrefTable: inout [Int: PDFXRefEntry],
         trailer: inout [String: PDFObject]
     ) {
-        let bytes = Array(data)
-        let n = bytes.count
-        var i = headerOffset
         var catalogRef: (Int, Int)?
 
-        while i < n {
-            // Skip to start of a line or after whitespace
-            if i == headerOffset || bytes[i - 1] == 0x0A || bytes[i - 1] == 0x0D || bytes[i - 1] == 0x20 {
-                // Check for `N G obj`
-                if bytes[i] >= 0x30 && bytes[i] <= 0x39 {
-                    var lexer = PDFLexer(data: data, offset: i)
-                    if let objNum = lexer.readInt(),
-                       let genNum = lexer.readInt(),
-                       let kw = lexer.readToken(),
-                       kw == "obj",
-                       objNum > 0, genNum >= 0
-                    {
-                        xrefTable[objNum] = .inUse(offset: i - headerOffset, genNum: genNum)
-                        // Peek if this object is the /Catalog or an /XRef stream
-                        if let parsed = lexer.parseObject() {
-                            if let d = parsed.dictValue {
-                                let t = d["Type"]?.nameValue
-                                if t == "Catalog" {
-                                    catalogRef = (objNum, genNum)
-                                } else if t == "XRef" {
-                                    for key in ["Root", "Info", "ID", "Encrypt", "Size"] {
-                                        if let v = d[key] {
-                                            trailer[key] = v
+        data.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let n = bytes.count
+            var i = headerOffset
+
+            while i < n {
+                // Skip to start of a line or after whitespace
+                if i == headerOffset || bytes[i - 1] == 0x0A || bytes[i - 1] == 0x0D || bytes[i - 1] == 0x20 {
+                    // Check for `N G obj`
+                    if bytes[i] >= 0x30 && bytes[i] <= 0x39 {
+                        var lexer = PDFLexer(data: data, offset: i)
+                        if let objNum = lexer.readInt(),
+                           let genNum = lexer.readInt(),
+                           let kw = lexer.readToken(),
+                           kw == "obj",
+                           objNum > 0, genNum >= 0
+                        {
+                            xrefTable[objNum] = .inUse(offset: i - headerOffset, genNum: genNum)
+                            // Peek if this object is the /Catalog or an /XRef stream
+                            if let parsed = lexer.parseObject() {
+                                if let d = parsed.dictValue {
+                                    let t = d["Type"]?.nameValue
+                                    if t == "Catalog" {
+                                        catalogRef = (objNum, genNum)
+                                    } else if t == "XRef" {
+                                        for key in ["Root", "Info", "ID", "Encrypt", "Size"] {
+                                            if let v = d[key] {
+                                                trailer[key] = v
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        i = max(i + 1, lexer.position)
-                        continue
-                    }
-                } else if bytes[i] == 0x74 { // 't' -> check for "trailer"
-                    if i + 7 <= n,
-                       bytes[i] == 0x74, bytes[i + 1] == 0x72, bytes[i + 2] == 0x61,
-                       bytes[i + 3] == 0x69, bytes[i + 4] == 0x6C, bytes[i + 5] == 0x65,
-                       bytes[i + 6] == 0x72
-                    {
-                        var lexer = PDFLexer(data: data, offset: i + 7)
-                        if let dict = lexer.parseObject()?.dictValue {
-                            for (k, v) in dict {
-                                trailer[k] = v
-                            }
-                            i = max(i + 7, lexer.position)
+                            i = max(i + 1, lexer.position)
                             continue
+                        }
+                    } else if bytes[i] == 0x74 { // 't' -> check for "trailer"
+                        if i + 7 <= n,
+                           bytes[i] == 0x74, bytes[i + 1] == 0x72, bytes[i + 2] == 0x61,
+                           bytes[i + 3] == 0x69, bytes[i + 4] == 0x6C, bytes[i + 5] == 0x65,
+                           bytes[i + 6] == 0x72
+                        {
+                            var lexer = PDFLexer(data: data, offset: i + 7)
+                            if let dict = lexer.parseObject()?.dictValue {
+                                for (k, v) in dict {
+                                    trailer[k] = v
+                                }
+                                i = max(i + 7, lexer.position)
+                                continue
+                            }
                         }
                     }
                 }
+                i += 1
             }
-            i += 1
         }
 
         if trailer["Root"] == nil, let (cObj, cGen) = catalogRef {

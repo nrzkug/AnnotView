@@ -27,11 +27,10 @@ actor SwiftPDFAnnotationStatusWriter: AnnotationStatusUpdating {
 
         let store = try await storeCache.store(for: documentURL)
         let writer = PDFIncrementalWriter(store: store)
-        let annotIndex = writer.annotationIndex(for: store.pages())
 
         for update in updates {
             guard let targetObjNum = SwiftPDFAnnotationWriter.parseObjectNumber(from: update.sourceID),
-                  let found = writer.findAnnotation(objNum: targetObjNum, in: annotIndex) else {
+                  let found = writer.findAnnotationDirect(objNum: targetObjNum) else {
                 throw StatusWriterError.annotationNotFound(update.sourceID)
             }
 

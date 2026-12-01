@@ -204,16 +204,32 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
         guard let array = object?.arrayValue, array.count >= 8 else {
             return []
         }
-        let numbers = array.compactMap { store.resolve($0)?.realValue }
-        let quadCount = numbers.count / 8
-        guard quadCount > 0 else { return [] }
-
         var points: [CGPoint] = []
-        points.reserveCapacity(quadCount * 4)
-        for q in 0..<quadCount {
-            let base = q * 8
-            for p in 0..<4 {
-                points.append(CGPoint(x: numbers[base + p * 2], y: numbers[base + p * 2 + 1]))
+        points.reserveCapacity((array.count / 8) * 4)
+
+        var pendingX: Double?
+        var quadBuffer = (CGPoint.zero, CGPoint.zero, CGPoint.zero, CGPoint.zero)
+        var quadIdx = 0
+
+        for item in array {
+            guard let val = store.resolve(item)?.realValue else { continue }
+            if let x = pendingX {
+                let pt = CGPoint(x: x, y: val)
+                pendingX = nil
+                switch quadIdx {
+                case 0: quadBuffer.0 = pt; quadIdx = 1
+                case 1: quadBuffer.1 = pt; quadIdx = 2
+                case 2: quadBuffer.2 = pt; quadIdx = 3
+                default:
+                    quadBuffer.3 = pt
+                    points.append(quadBuffer.0)
+                    points.append(quadBuffer.1)
+                    points.append(quadBuffer.2)
+                    points.append(quadBuffer.3)
+                    quadIdx = 0
+                }
+            } else {
+                pendingX = val
             }
         }
         return points

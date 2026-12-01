@@ -196,34 +196,58 @@ enum PDFTextString {
 
     /// Decode a PDF text string (UTF-16BE with BOM, UTF-8 with BOM, UTF-16LE fallback, or PDFDocEncoding).
     static func decode(_ data: Data) -> String {
-        let bytes = Array(data)
-        if bytes.count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-            return decodeUTF16(bytes[2...], bigEndian: true)
-        }
-        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-            return String(decoding: bytes[3...], as: UTF8.self)
-        }
-        if bytes.count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-            return decodeUTF16(bytes[2...], bigEndian: false)
-        }
-        var scalars = String.UnicodeScalarView()
-        scalars.reserveCapacity(bytes.count)
-        for b in bytes {
-            let code = pdfDocEncodingTable[Int(b)]
-            if let scalar = Unicode.Scalar(code) {
-                scalars.append(scalar)
+        guard !data.isEmpty else { return "" }
+        return data.withUnsafeBytes { rawBuf -> String in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            if count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+                return decodeUTF16(bytes, from: 2, bigEndian: true)
             }
+            if count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+                return String(decoding: bytes[3..<count], as: UTF8.self)
+            }
+            if count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+                return decodeUTF16(bytes, from: 2, bigEndian: false)
+            }
+            // Fast path: printable ASCII + common whitespace (0x09, 0x0A, 0x0D, 0x20...0x7E)
+            // maps 1:1 in PDFDocEncoding.
+            var isPureASCII = true
+            for i in 0..<count {
+                let b = bytes[i]
+                if (b >= 0x20 && b <= 0x7E) || b == 0x09 || b == 0x0A || b == 0x0D {
+                    continue
+                }
+                isPureASCII = false
+                break
+            }
+            if isPureASCII {
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            var scalars = String.UnicodeScalarView()
+            scalars.reserveCapacity(count)
+            for i in 0..<count {
+                let code = pdfDocEncodingTable[Int(bytes[i])]
+                if let scalar = Unicode.Scalar(code) {
+                    scalars.append(scalar)
+                }
+            }
+            return String(scalars)
         }
-        return String(scalars)
     }
 
-    private static func decodeUTF16(_ slice: ArraySlice<UInt8>, bigEndian: Bool) -> String {
+    private static func decodeUTF16(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        from start: Int,
+        bigEndian: Bool
+    ) -> String {
+        let byteCount = bytes.count - start
+        guard byteCount >= 2 else { return "" }
         var units: [UInt16] = []
-        units.reserveCapacity(slice.count / 2)
-        var i = slice.startIndex
-        while i + 1 < slice.endIndex {
-            let b0 = UInt16(slice[i])
-            let b1 = UInt16(slice[i + 1])
+        units.reserveCapacity(byteCount / 2)
+        var i = start
+        while i + 1 < bytes.count {
+            let b0 = UInt16(bytes[i])
+            let b1 = UInt16(bytes[i + 1])
             let unit = bigEndian ? ((b0 << 8) | b1) : ((b1 << 8) | b0)
             units.append(unit)
             i += 2
@@ -272,24 +296,53 @@ enum PDFTextString {
 // MARK: - PDFDate
 
 enum PDFDate {
+    private static let utcCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }()
+
     /// Parse a PDF date string (`D:YYYYMMDDHHmmSSOHH'mm'` and partial variants) to `Date`.
     static func parse(_ raw: String) -> Date? {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
-        if s.hasPrefix("D:") || s.hasPrefix("d:") {
-            s.removeFirst(2)
+        let utf8 = raw.utf8
+        var idx = utf8.startIndex
+        var end = utf8.endIndex
+
+        @inline(__always)
+        func isASCIIWhitespace(_ b: UInt8) -> Bool {
+            b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C || b == 0x0B
         }
-        let chars = Array(s)
-        var idx = 0
+
+        while idx < end && isASCIIWhitespace(utf8[idx]) {
+            utf8.formIndex(after: &idx)
+        }
+        while end > idx {
+            let prev = utf8.index(before: end)
+            if isASCIIWhitespace(utf8[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        guard idx < end else { return nil }
+
+        // Optional leading "D:" or "d:"
+        let nextIdx = utf8.index(after: idx)
+        if nextIdx < end, (utf8[idx] == 0x44 || utf8[idx] == 0x64), utf8[nextIdx] == 0x3A {
+            idx = utf8.index(after: nextIdx)
+        }
 
         func readDigits(_ count: Int) -> Int? {
-            guard idx + count <= chars.count else { return nil }
+            var cur = idx
             var val = 0
             for _ in 0..<count {
-                guard let d = chars[idx].wholeNumberValue else { return nil }
-                val = val * 10 + d
-                idx += 1
+                guard cur < end else { return nil }
+                let b = utf8[cur]
+                guard b >= 0x30 && b <= 0x39 else { return nil }
+                val = val * 10 + Int(b - 0x30)
+                utf8.formIndex(after: &cur)
             }
+            idx = cur
             return val
         }
 
@@ -308,39 +361,37 @@ enum PDFDate {
         else { return nil }
 
         var tzOffsetSeconds = 0
-        if idx < chars.count {
-            let signChar = chars[idx]
-            if signChar == "Z" || signChar == "z" {
+        if idx < end {
+            let signByte = utf8[idx]
+            if signByte == 0x5A || signByte == 0x7A { // 'Z' or 'z'
                 tzOffsetSeconds = 0
-            } else if signChar == "+" || signChar == "-" {
-                idx += 1
-                let sign = (signChar == "+") ? 1 : -1
+            } else if signByte == 0x2B || signByte == 0x2D { // '+' or '-'
+                utf8.formIndex(after: &idx)
+                let sign = (signByte == 0x2B) ? 1 : -1
                 let tzHour = readDigits(2) ?? 0
-                if idx < chars.count && (chars[idx] == "'" || chars[idx] == ":") {
-                    idx += 1
+                if idx < end && (utf8[idx] == 0x27 || utf8[idx] == 0x3A) { // '\'' or ':'
+                    utf8.formIndex(after: &idx)
                 }
                 let tzMin = readDigits(2) ?? 0
                 tzOffsetSeconds = sign * (tzHour * 3600 + tzMin * 60)
             }
         }
 
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: tzOffsetSeconds) ?? TimeZone(secondsFromGMT: 0)!
-        var comps = DateComponents()
-        comps.year = year
-        comps.month = month
-        comps.day = day
-        comps.hour = hour
-        comps.minute = minute
-        comps.second = min(second, 59)
-        return cal.date(from: comps)
+        // Fast proleptic Gregorian days-since-1970-01-01 (Howard Hinnant's civil-to-days)
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let daysSinceEpoch = era * 146_097 + doe - 719_468
+        let totalSeconds = Int64(daysSinceEpoch) * 86_400
+            + Int64(hour * 3_600 + minute * 60 + min(second, 59) - tzOffsetSeconds)
+        return Date(timeIntervalSince1970: TimeInterval(totalSeconds))
     }
 
     /// Format a `Date` as UTC `D:YYYYMMDDHHmmSSZ`.
     static func format(_ date: Date) -> String {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let c = utcCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         return String(
             format: "D:%04d%02d%02d%02d%02d%02dZ",
             c.year ?? 1970,

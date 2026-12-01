@@ -155,6 +155,42 @@ final class PDFIncrementalWriter {
         return IndexedAnnotation(page: entry.page, objNum: objNum, genNum: entry.genNum, dict: dict)
     }
 
+    /// O(1) lookup of an annotation dictionary by object number without scanning all pages.
+    /// Verifies the object exists and is a dictionary with `/Subtype` (or `/Type /Annot`).
+    func findAnnotationDirect(objNum: Int) -> (objNum: Int, genNum: Int, dict: [String: PDFObject])? {
+        guard objNum > 0,
+              let dict = currentObject(number: objNum, generation: 0)?.dictValue,
+              dict["Subtype"] != nil || dict["Type"]?.nameValue == "Annot" else {
+            return nil
+        }
+        return (objNum: objNum, genNum: 0, dict: dict)
+    }
+
+    /// Resolves an annotation and its owning page in O(1) via its `/P` reference when available,
+    /// falling back to lazily building `annotationIndex(for: pages)` only when `/P` is absent or stale.
+    func findAnnotationWithPage(
+        objNum: Int,
+        pages: [PDFPageRecord],
+        lazyIndex: inout [Int: (page: PDFPageRecord, genNum: Int)]?
+    ) -> IndexedAnnotation? {
+        if let index = lazyIndex {
+            return findAnnotation(objNum: objNum, in: index)
+        }
+        if let direct = findAnnotationDirect(objNum: objNum),
+           let pageObjNum = direct.dict["P"]?.indirectRefValue?.objNum,
+           let page = store.page(forObjNum: pageObjNum) {
+            let annots = pageAnnots(for: page)
+            for item in annots {
+                if case let .indirectRef(num, gen) = item, num == objNum {
+                    return IndexedAnnotation(page: page, objNum: objNum, genNum: gen, dict: direct.dict)
+                }
+            }
+        }
+        let built = annotationIndex(for: pages)
+        lazyIndex = built
+        return findAnnotation(objNum: objNum, in: built)
+    }
+
     /// Removes the annotation with object number `objNum` from `page`'s `/Annots` array.
     @discardableResult
     func removeAnnot(objNum: Int, from page: PDFPageRecord) -> Bool {
@@ -180,9 +216,9 @@ final class PDFIncrementalWriter {
             return Data()
         }
 
-        let baseCount = store.rawData.count
+        let baseCount = store.byteCount
         var suffix = Data()
-        if let lastByte = store.rawData.last, lastByte != 0x0A && lastByte != 0x0D {
+        if let lastByte = store.lastByte, lastByte != 0x0A && lastByte != 0x0D {
             suffix.append(0x0A)
         }
 
@@ -246,7 +282,7 @@ final class PDFIncrementalWriter {
         let target = destinationURL.resolvingSymlinksInPath()
         var st = Darwin.stat()
         if stat(target.path, &st) == 0,
-           Int64(st.st_size) == Int64(store.rawData.count),
+           Int64(st.st_size) == Int64(store.byteCount),
            let tempDir = try? Self.makeReplacementDirectory(for: target, fileManager: fileManager) {
             defer { try? fileManager.removeItem(at: tempDir) }
             let tempFileURL = tempDir.appendingPathComponent("output.pdf")
@@ -261,7 +297,7 @@ final class PDFIncrementalWriter {
                     try? handle.close()
                     throw error
                 }
-                let expectedSize = Int64(store.rawData.count + suffix.count)
+                let expectedSize = Int64(store.byteCount + suffix.count)
                 let writtenSize = (try? fileManager.attributesOfItem(atPath: tempFileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
                 if writtenSize == expectedSize {
                     _ = try fileManager.replaceItemAt(target, withItemAt: tempFileURL)

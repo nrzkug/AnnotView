@@ -113,11 +113,79 @@ struct PDFLexer {
 
     mutating func readInt() -> Int? {
         let saved = position
-        guard let token = readToken(), let val = Int(token) else {
+        skipWhitespaceAndComments()
+        guard position < count else {
             position = saved
             return nil
         }
-        return val
+        let start = position
+        var isNegative = false
+        let first = byte(at: position)
+        if first == 0x2D { // '-'
+            isNegative = true
+            position += 1
+        } else if first == 0x2B { // '+'
+            position += 1
+        }
+        var hasDigit = false
+        var value: Int = 0
+        while position < count {
+            let b = byte(at: position)
+            if b >= 0x30 && b <= 0x39 {
+                hasDigit = true
+                let digit = Int(b - 0x30)
+                let (mul, overflow1) = value.multipliedReportingOverflow(by: 10)
+                if overflow1 {
+                    position = saved
+                    return nil
+                }
+                let (next, overflow2) = isNegative
+                    ? mul.subtractingReportingOverflow(digit)
+                    : mul.addingReportingOverflow(digit)
+                if overflow2 {
+                    position = saved
+                    return nil
+                }
+                value = next
+                position += 1
+            } else if Self.isWhitespace(b) || Self.isDelimiter(b) {
+                break
+            } else {
+                position = saved
+                return nil
+            }
+        }
+        guard hasDigit, position > start else {
+            position = saved
+            return nil
+        }
+        return value
+    }
+
+    /// Reads a single-byte keyword token (such as `"n"` or `"f"` in classic xref tables)
+    /// without allocating a `String`. Returns `nil` if the next token is not a single byte.
+    mutating func readSingleByteToken() -> UInt8? {
+        let saved = position
+        skipWhitespaceAndComments()
+        guard position < count else {
+            position = saved
+            return nil
+        }
+        let b = byte(at: position)
+        guard !Self.isWhitespace(b), !Self.isDelimiter(b) else {
+            position = saved
+            return nil
+        }
+        let next = position + 1
+        if next < count {
+            let nb = byte(at: next)
+            if !Self.isWhitespace(nb) && !Self.isDelimiter(nb) {
+                position = saved
+                return nil
+            }
+        }
+        position = next
+        return b
     }
 
     /// Reads until the next CR/LF/CRLF (consuming the line terminator).
@@ -175,39 +243,87 @@ struct PDFLexer {
 
     private mutating func parseAtomOrIndirectRef() -> PDFObject? {
         let saved = position
-        guard let token = readToken() else { return nil }
-
-        switch token {
-        case "null":
-            return .null
-        case "true":
-            return .bool(true)
-        case "false":
-            return .bool(false)
-        default:
-            break
-        }
-
-        // Check for numeric value
-        if let intVal = parseStrictInt64(token) {
-            // Look ahead for `N G R` indirect reference (only if N >= 0)
-            if intVal >= 0 && intVal <= Int64(Int.max) {
-                let afterFirst = position
-                if let genToken = readToken(),
-                   let genVal = parseStrictInt64(genToken),
-                   genVal >= 0 && genVal <= Int64(Int.max),
-                   let rToken = readToken(),
-                   rToken == "R"
-                {
-                    return .indirectRef(objNum: Int(intVal), genNum: Int(genVal))
-                }
-                position = afterFirst
+        skipWhitespaceAndComments()
+        guard position < count else { return nil }
+        let start = position
+        while position < count {
+            let b = byte(at: position)
+            if Self.isWhitespace(b) || Self.isDelimiter(b) {
+                break
             }
-            return .int(intVal)
+            position += 1
+        }
+        let end = position
+        let len = end - start
+        guard len > 0 else { return nil }
+
+        let first = byte(at: start)
+
+        // Keywords: null, true, false (byte-matched with zero String allocation)
+        if first == 0x6E && len == 4 // 'n' -> "null"
+            && byte(at: start + 1) == 0x75
+            && byte(at: start + 2) == 0x6C
+            && byte(at: start + 3) == 0x6C
+        {
+            return .null
+        }
+        if first == 0x74 && len == 4 // 't' -> "true"
+            && byte(at: start + 1) == 0x72
+            && byte(at: start + 2) == 0x75
+            && byte(at: start + 3) == 0x65
+        {
+            return .bool(true)
+        }
+        if first == 0x66 && len == 5 // 'f' -> "false"
+            && byte(at: start + 1) == 0x61
+            && byte(at: start + 2) == 0x6C
+            && byte(at: start + 3) == 0x73
+            && byte(at: start + 4) == 0x65
+        {
+            return .bool(false)
         }
 
-        if let doubleVal = parseStrictDouble(token) {
-            return .real(doubleVal)
+        // Numeric values: leading digit, '+', '-', or '.'
+        if (first >= 0x30 && first <= 0x39) || first == 0x2B || first == 0x2D || first == 0x2E {
+            if let intVal = parseStrictInt64(from: start, to: end) {
+                // Look ahead for `N G R` indirect reference (only if N >= 0)
+                if intVal >= 0 && intVal <= Int64(Int.max) {
+                    let afterFirst = position
+                    skipWhitespaceAndComments()
+                    if position < count {
+                        let nextFirst = byte(at: position)
+                        if (nextFirst >= 0x30 && nextFirst <= 0x39) || nextFirst == 0x2B {
+                            let genStart = position
+                            while position < count {
+                                let b = byte(at: position)
+                                if Self.isWhitespace(b) || Self.isDelimiter(b) { break }
+                                position += 1
+                            }
+                            if let genVal = parseStrictInt64(from: genStart, to: position),
+                               genVal >= 0 && genVal <= Int64(Int.max)
+                            {
+                                skipWhitespaceAndComments()
+                                if position < count && byte(at: position) == 0x52 { // 'R'
+                                    let afterR = position + 1
+                                    if afterR == count
+                                        || Self.isWhitespace(byte(at: afterR))
+                                        || Self.isDelimiter(byte(at: afterR))
+                                    {
+                                        position = afterR
+                                        return .indirectRef(objNum: Int(intVal), genNum: Int(genVal))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    position = afterFirst
+                }
+                return .int(intVal)
+            }
+
+            if let doubleVal = parseStrictDouble(from: start, to: end) {
+                return .real(doubleVal)
+            }
         }
 
         // Unknown keyword (e.g., "endobj", "endstream", "stream", "xref") — rewind so caller sees it
@@ -215,46 +331,121 @@ struct PDFLexer {
         return nil
     }
 
-    private func parseStrictInt64(_ s: String) -> Int64? {
-        guard !s.isEmpty else { return nil }
-        var hasDigit = false
-        for (i, ch) in s.utf8.enumerated() {
-            if i == 0 && (ch == 0x2B || ch == 0x2D) { continue }
-            if ch >= 0x30 && ch <= 0x39 {
-                hasDigit = true
-            } else {
-                return nil
-            }
+    private func parseStrictInt64(from start: Int, to end: Int) -> Int64? {
+        guard start < end else { return nil }
+        var idx = start
+        var isNegative = false
+        let first = byte(at: idx)
+        if first == 0x2D {
+            isNegative = true
+            idx += 1
+        } else if first == 0x2B {
+            idx += 1
         }
-        guard hasDigit else { return nil }
-        return Int64(s)
+        guard idx < end else { return nil }
+        var value: Int64 = 0
+        while idx < end {
+            let b = byte(at: idx)
+            guard b >= 0x30 && b <= 0x39 else { return nil }
+            let digit = Int64(b - 0x30)
+            let (mul, ov1) = value.multipliedReportingOverflow(by: 10)
+            if ov1 { return nil }
+            let (next, ov2) = isNegative
+                ? mul.subtractingReportingOverflow(digit)
+                : mul.addingReportingOverflow(digit)
+            if ov2 { return nil }
+            value = next
+            idx += 1
+        }
+        return value
     }
 
-    private func parseStrictDouble(_ s: String) -> Double? {
-        guard !s.isEmpty else { return nil }
+    private func parseStrictDouble(from start: Int, to end: Int) -> Double? {
+        guard start < end else { return nil }
+        var idx = start
+        var isNegative = false
+        let first = byte(at: idx)
+        if first == 0x2D {
+            isNegative = true
+            idx += 1
+        } else if first == 0x2B {
+            idx += 1
+        }
         var hasDigit = false
         var dotCount = 0
-        for (i, ch) in s.utf8.enumerated() {
-            if i == 0 && (ch == 0x2B || ch == 0x2D) { continue }
-            if ch == 0x2E {
+        var mantissa: UInt64 = 0
+        var fracDigits = 0
+        var digitCount = 0
+        var fastOverflow = false
+
+        while idx < end {
+            let b = byte(at: idx)
+            if b == 0x2E { // '.'
                 dotCount += 1
                 if dotCount > 1 { return nil }
-            } else if ch >= 0x30 && ch <= 0x39 {
+            } else if b >= 0x30 && b <= 0x39 {
                 hasDigit = true
+                digitCount += 1
+                if !fastOverflow {
+                    if digitCount <= 15 {
+                        mantissa = mantissa * 10 + UInt64(b - 0x30)
+                        if dotCount == 1 {
+                            fracDigits += 1
+                        }
+                    } else {
+                        fastOverflow = true
+                    }
+                }
             } else {
                 return nil
             }
+            idx += 1
         }
         guard hasDigit else { return nil }
-        return Double(s)
+
+        if !fastOverflow {
+            var val = Double(mantissa)
+            if fracDigits > 0 {
+                val /= Self.pow10Table[fracDigits]
+            }
+            return isNegative ? -val : val
+        }
+        let slice = data[(data.startIndex + start)..<(data.startIndex + end)]
+        return Double(String(decoding: slice, as: UTF8.self))
     }
+
+    private static let pow10Table: [Double] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ]
 
     // MARK: - Literal String (...)
 
     private mutating func parseLiteralString() -> Data {
         // Consume '('
         position += 1
-        var bytes: [UInt8] = []
+        let start = position
+
+        // Fast path: unescaped, non-nested literal string without CR
+        while position < count {
+            let b = byte(at: position)
+            if b == 0x29 { // ')'
+                let slice = data[(data.startIndex + start)..<(data.startIndex + position)]
+                position += 1
+                return Data(slice)
+            }
+            if b == 0x28 || b == 0x5C || b == 0x0D { // '(', '\', CR
+                break
+            }
+            position += 1
+        }
+
+        if position >= count {
+            let slice = data[(data.startIndex + start)..<(data.startIndex + position)]
+            return Data(slice)
+        }
+
+        var bytes: [UInt8] = Array(data[(data.startIndex + start)..<(data.startIndex + position)])
         var parenDepth = 1
 
         while position < count && parenDepth > 0 {
@@ -364,8 +555,28 @@ struct PDFLexer {
     private mutating func parseName() -> String {
         // Consume '/'
         position += 1
-        var bytes: [UInt8] = []
+        let start = position
 
+        // Fast path: no `#XX` hex escapes (true for >99.9% of PDF names)
+        var hasHashEscape = false
+        while position < count {
+            let b = byte(at: position)
+            if Self.isWhitespace(b) || Self.isDelimiter(b) {
+                break
+            }
+            if b == 0x23 { // '#'
+                hasHashEscape = true
+                break
+            }
+            position += 1
+        }
+
+        if !hasHashEscape {
+            let slice = data[(data.startIndex + start)..<(data.startIndex + position)]
+            return String(decoding: slice, as: UTF8.self)
+        }
+
+        var bytes: [UInt8] = Array(data[(data.startIndex + start)..<(data.startIndex + position)])
         while position < count {
             let b = byte(at: position)
             if Self.isWhitespace(b) || Self.isDelimiter(b) {
@@ -457,6 +668,38 @@ struct PDFLexer {
         return .dict(dict)
     }
 
+    /// Matches an exact ASCII keyword token at the current position (after skipping whitespace/comments)
+    /// without allocating a `String`. Advances `position` past the keyword on match; leaves `position` unchanged otherwise.
+    private mutating func consumeKeyword(_ bytes: [UInt8]) -> Bool {
+        let saved = position
+        skipWhitespaceAndComments()
+        let len = bytes.count
+        guard position + len <= count else {
+            position = saved
+            return false
+        }
+        for i in 0..<len {
+            if byte(at: position + i) != bytes[i] {
+                position = saved
+                return false
+            }
+        }
+        let after = position + len
+        if after < count {
+            let nb = byte(at: after)
+            if !Self.isWhitespace(nb) && !Self.isDelimiter(nb) {
+                position = saved
+                return false
+            }
+        }
+        position = after
+        return true
+    }
+
+    private static let kwObj: [UInt8] = [0x6F, 0x62, 0x6A] // "obj"
+    private static let kwEndObj: [UInt8] = [0x65, 0x6E, 0x64, 0x6F, 0x62, 0x6A] // "endobj"
+    private static let kwStream: [UInt8] = [0x73, 0x74, 0x72, 0x65, 0x61, 0x6D] // "stream"
+
     // MARK: - Indirect Object (N G obj ... [stream ... endstream] ... endobj)
 
     mutating func parseIndirectObject(
@@ -465,17 +708,13 @@ struct PDFLexer {
         skipWhitespaceAndComments()
         guard let objNum = readInt(),
               let genNum = readInt(),
-              let objKw = readToken(),
-              objKw == "obj"
+              consumeKeyword(Self.kwObj)
         else { return nil }
 
-        skipWhitespaceAndComments()
         // Empty indirect object (`N G obj endobj`) -> `.null`
-        let beforeVal = position
-        if let kw = readToken(), kw == "endobj" {
+        if consumeKeyword(Self.kwEndObj) {
             return (objNum, genNum, .null)
         }
-        position = beforeVal
 
         guard var obj = parseObject() else {
             return (objNum, genNum, .null)
@@ -483,20 +722,14 @@ struct PDFLexer {
 
         // Check for stream following a dictionary
         if case .dict(let dict) = obj {
-            let afterDict = position
-            if let kw = readToken(), kw == "stream" {
+            if consumeKeyword(Self.kwStream) {
                 let streamData = readStreamBody(dict: dict, lengthResolver: lengthResolver)
                 obj = .stream(dict: dict, data: streamData)
-            } else {
-                position = afterDict
             }
         }
 
         // Consume optional trailing `endobj`
-        let afterObj = position
-        if let kw = readToken(), kw != "endobj" {
-            position = afterObj
-        }
+        _ = consumeKeyword(Self.kwEndObj)
 
         return (objNum, genNum, obj)
     }

@@ -1059,4 +1059,52 @@ struct SwiftPDFCoreTests {
         let pdfKitDoc = try #require(PDFDocument(url: url))
         #expect(pdfKitDoc.page(at: 0)?.annotations.count == 1)
     }
+
+    @Test @MainActor
+    func segmentedDocumentStorePreservesPagesAndReadsAcrossAppends() async throws {
+        let dir = try makeTempDir("SwiftPDFSegmentedStore")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("segmented.pdf")
+        try writeBlankPDF(to: url)
+
+        var store = try PDFDocumentStore(url: url)
+        let initialPages = store.pages()
+        #expect(initialPages.count == 1)
+        let pageObjNum = initialPages[0].pageObjNum
+        #expect(store.page(forObjNum: pageObjNum)?.pageIndex == 0)
+
+        var createdObjNums: [Int] = []
+        for i in 1...4 {
+            let writer = PDFIncrementalWriter(store: store)
+            let page = try #require(store.pages().first)
+            let ref = writer.allocateObject(.dict([
+                "Type": .name("Annot"),
+                "Subtype": .name("Text"),
+                "Rect": .array([.real(Double(20 * i)), .real(40), .real(Double(20 * i + 20)), .real(60)]),
+                "P": .indirectRef(objNum: page.pageObjNum, genNum: page.pageGenNum),
+                "Contents": .string(PDFTextString.encode("Segment note \(i)")),
+                "T": .string(PDFTextString.encode("Tester"))
+            ]))
+            writer.appendAnnot(ref, to: page)
+            let suffix = writer.buildIncrementalSuffix()
+            let expectedByteCount = store.byteCount + suffix.count
+            let nextStore = try #require(PDFDocumentStore(appending: suffix, to: store))
+            #expect(nextStore.byteCount == expectedByteCount)
+            #expect(nextStore.rawData.count == expectedByteCount)
+            #expect(nextStore.pages().count == 1)
+            #expect(nextStore.page(forObjNum: pageObjNum)?.pageIndex == 0)
+            createdObjNums.append(ref.objNum)
+            store = nextStore
+        }
+
+        // Verify all 4 annotations across all appended segments are readable
+        let parser = SwiftPDFAnnotationParser()
+        let parsed = parser.parseAnnotations(in: store)
+        #expect(parsed.count == 4)
+        #expect(parsed.map(\.contents) == ["Segment note 1", "Segment note 2", "Segment note 3", "Segment note 4"])
+        for (idx, objNum) in createdObjNums.enumerated() {
+            let dict = try #require(store.object(number: objNum)?.dictValue)
+            #expect(dict["Contents"]?.textString == "Segment note \(idx + 1)")
+        }
+    }
 }
