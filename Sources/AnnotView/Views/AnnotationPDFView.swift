@@ -13,7 +13,8 @@ private final class DisplayLinkProxy: NSObject {
     }
 
     @objc func tick(_ link: CADisplayLink) {
-        handler(CACurrentMediaTime())
+        let timestamp = link.targetTimestamp > 0 ? link.targetTimestamp : CACurrentMediaTime()
+        handler(timestamp)
     }
 }
 
@@ -290,7 +291,9 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             // the preview or losing its pinned/editor state. Avoid Task churn
             // on every scroll frame when no popover is visible.
             MainActor.assumeIsolated {
-                guard let self, self.popoverCoordinator.presentedAnnotationID != nil else { return }
+                guard let self,
+                      !self.isViewportGlideActive,
+                      self.popoverCoordinator.presentedAnnotationID != nil else { return }
                 self.popoverCoordinator.reposition()
             }
         }
@@ -792,9 +795,9 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     }
 
     static func glideDuration(forDistance distance: CGFloat, viewportHeight: CGFloat) -> TimeInterval {
-        guard viewportHeight > 0 else { return ReaderMotion.scene }
+        guard viewportHeight > 0 else { return ReaderMotion.panel }
         let ratio = min(1.0, max(0.0, Double(distance / (viewportHeight * 1.5))))
-        return ReaderMotion.panel + (ReaderMotion.scene - ReaderMotion.panel) * ratio
+        return ReaderMotion.normal + (ReaderMotion.panel - ReaderMotion.normal) * ratio
     }
 
     private func ensureDocumentLayoutIfNeeded() {
@@ -820,12 +823,17 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         )
     }
 
-    private func applyScrollOrigin(_ origin: CGPoint) {
+    private func applyScrollOrigin(_ origin: CGPoint, reflectScrollers: Bool = true) {
         guard let documentView else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         if let scrollView = documentView.enclosingScrollView {
             let clipView = scrollView.contentView
             clipView.setBoundsOrigin(origin)
-            scrollView.reflectScrolledClipView(clipView)
+            if reflectScrollers {
+                scrollView.reflectScrolledClipView(clipView)
+            }
         } else {
             documentView.scroll(origin)
         }
@@ -959,7 +967,10 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         }
         let elapsed = max(0, now - viewportGlideStartTime)
         let sample = glide.sample(at: elapsed)
-        applyScrollOrigin(constrainedScrollOrigin(sample.point))
+        applyScrollOrigin(
+            constrainedScrollOrigin(sample.point),
+            reflectScrollers: sample.isFinished
+        )
 
         if sample.isFinished {
             let completion = viewportGlideCompletion
@@ -978,6 +989,9 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         stopViewportGlideTimers()
         viewportGlide = nil
         viewportGlideCompletion = nil
+        if let scrollView = documentView?.enclosingScrollView {
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
     }
 
     private func startViewportGlideDriverIfNeeded() {
@@ -987,10 +1001,11 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
                 self?.stepViewportGlide(at: now)
             }
             let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
             link.add(to: .main, forMode: .common)
             viewportGlideDisplayLink = link
         } else {
-            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.stepViewportGlide()
                 }
@@ -1172,6 +1187,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         if isReduceMotionEnabled || duration <= 0 || abs(targetScale - currentScale) <= 0.001 {
             stopZoomTimers()
             zoomAnimation = nil
+            documentView?.enclosingScrollView?.contentView.layer?.removeAnimation(forKey: "annotview.gpuZoom")
             scaleFactor = targetScale
             recenterZoomAnchor(
                 page: anchorPage,
@@ -1181,16 +1197,37 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             return
         }
 
-        zoomAnimation = ZoomAnimationState(
-            startScale: currentScale,
-            targetScale: targetScale,
-            startTime: CACurrentMediaTime(),
-            duration: duration,
-            anchorPage: anchorPage,
-            anchorPagePoint: anchorPagePoint,
+        // Commit the final PDFKit scaleFactor ONCE so PDFKit never re-rasterizes
+        // pages 60–120 times per second on the CPU; then animate the transition
+        // 100% on the GPU via a CoreAnimation transform on the clip view layer.
+        stopZoomTimers()
+        zoomAnimation = nil
+
+        let fromRatio = currentScale / targetScale
+        scaleFactor = targetScale
+        recenterZoomAnchor(
+            page: anchorPage,
+            pagePoint: anchorPagePoint,
             fallbackNormalizedCenter: fallbackNormalizedCenter
         )
-        startZoomDriverIfNeeded()
+
+        guard let clipView = documentView?.enclosingScrollView?.contentView else { return }
+        clipView.wantsLayer = true
+        guard let layer = clipView.layer else { return }
+
+        let center = CGPoint(x: clipView.bounds.midX, y: clipView.bounds.midY)
+        var startTransform = CATransform3DIdentity
+        startTransform = CATransform3DTranslate(startTransform, center.x, center.y, 0)
+        startTransform = CATransform3DScale(startTransform, fromRatio, fromRatio, 1)
+        startTransform = CATransform3DTranslate(startTransform, -center.x, -center.y, 0)
+
+        let anim = CABasicAnimation(keyPath: "sublayerTransform")
+        anim.fromValue = NSValue(caTransform3D: startTransform)
+        anim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        anim.duration = duration
+        anim.timingFunction = ReaderMotion.easeOutTimingFunction()
+        anim.isRemovedOnCompletion = true
+        layer.add(anim, forKey: "annotview.gpuZoom")
     }
 
     func stepZoomAnimation(at now: CFTimeInterval = CACurrentMediaTime()) {

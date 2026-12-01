@@ -213,30 +213,20 @@ struct CanvasSmoothMotionTests {
     // MARK: - Smooth Animated Zoom
 
     @Test @MainActor
-    func animatedZoomInterpolatesAndCompoundsRapidTaps() throws {
+    func animatedZoomCommitsTargetScaleOnceAndCompoundsRapidTaps() throws {
         let (view, _) = try Self.makePDFView(pageCount: 2)
         view.reduceMotionOverride = false
         view.scaleFactor = 1.0
 
-        let t0 = CACurrentMediaTime()
         view.animatedZoomIn()
-        #expect(view.isZoomAnimationActive == true)
-        let firstTarget = try #require(view.targetZoomScaleFactor)
-        #expect(abs(firstTarget - 1.25) < 0.01)
+        #expect(abs(view.scaleFactor - 1.25) < 0.01)
 
-        // Rapid second zoom-in mid-flight compounds on the target scale.
-        view.stepZoomAnimation(at: t0 + 0.05)
-        let midScale = view.scaleFactor
-        #expect(midScale > 1.0 && midScale < firstTarget)
-
+        // Rapid second zoom-in compounds cleanly on the committed scale.
         view.animatedZoomIn()
-        let secondTarget = try #require(view.targetZoomScaleFactor)
-        #expect(abs(secondTarget - 1.25 * 1.25) < 0.01)
+        #expect(abs(view.scaleFactor - 1.25 * 1.25) < 0.01)
 
-        // Settle zoom animation.
-        view.stepZoomAnimation(at: CACurrentMediaTime() + 1.0)
+        // GPU zoom never leaves a CPU per-frame zoom timer running.
         #expect(view.isZoomAnimationActive == false)
-        #expect(abs(view.scaleFactor - secondTarget) < 0.01)
     }
 
     @Test @MainActor

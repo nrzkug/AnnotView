@@ -603,11 +603,7 @@ private struct AnnotationListItem: View {
         }
         .opacity(isDimmed ? 0.76 : 1)
         .animation(
-            ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion),
-            value: isExpanded
-        )
-        .animation(
-            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
             value: isDimmed
         )
         .animation(
