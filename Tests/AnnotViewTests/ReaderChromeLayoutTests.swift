@@ -244,7 +244,7 @@ struct ReaderChromeLayoutTests {
     }
 
     @Test @MainActor
-    func toolbarColorItemFadesWithoutTogglingToolbarHiddenState() async throws {
+    func toolbarColorItemUsesNativeMenuItemAndTogglesHiddenState() throws {
         let controller = ReaderSplitViewController(
             sidebar: EmptyView(),
             main: EmptyView(),
@@ -271,14 +271,13 @@ struct ReaderChromeLayoutTests {
         defer { window.close() }
 
         let item = try #require(controller.colorToolbarItem)
-        let button = try #require(controller.colorSwatchButtonForTesting)
 
-        // Selection tool: slot remains unhidden (no toolbar pop), button is invisible & disabled.
-        #expect(!item.isHidden)
-        #expect(!button.isEnabled)
-        #expect(button.alphaValue == 0)
+        // Selection tool hides the native NSMenuToolbarItem cleanly.
+        #expect(item.isHidden)
+        #expect(item.isBordered)
+        #expect(!item.showsIndicator)
 
-        // Switching to highlight keeps item.isHidden == false and smoothly reveals the button.
+        // Switching to highlight unhides the item and populates swatch image + native menu.
         controller.update(
             sidebar: EmptyView(),
             main: EmptyView(),
@@ -290,12 +289,10 @@ struct ReaderChromeLayoutTests {
             colorRevision: 1
         )
         #expect(!item.isHidden)
-        #expect(button.isEnabled)
-        #expect(button.image != nil)
-        try await Task.sleep(for: .milliseconds(260))
-        #expect(button.alphaValue > 0.95)
+        #expect(item.image != nil)
+        #expect(item.menu.items.count == 5)
 
-        // Switching back to selection keeps item.isHidden == false and fades the button out.
+        // Switching back to selection hides the item again.
         controller.update(
             sidebar: EmptyView(),
             main: EmptyView(),
@@ -306,10 +303,7 @@ struct ReaderChromeLayoutTests {
             annotationTool: .selection,
             colorRevision: 1
         )
-        #expect(!item.isHidden)
-        #expect(!button.isEnabled)
-        try await Task.sleep(for: .milliseconds(220))
-        #expect(button.alphaValue < 0.05)
+        #expect(item.isHidden)
     }
 
     @Test @MainActor

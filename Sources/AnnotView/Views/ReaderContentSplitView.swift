@@ -1,5 +1,4 @@
 import AppKit
-import QuartzCore
 import SwiftUI
 
 /// Like Kaka's main split, all three columns extend behind native window
@@ -125,44 +124,6 @@ private final class SplitViewWidthPersister: @unchecked Sendable {
     }
 }
 
-private final class ToolbarColorSwatchButton: NSButton {
-    var popupMenu: NSMenu?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        bezelStyle = .texturedRounded
-        imagePosition = .imageOnly
-        isBordered = true
-        title = ""
-        wantsLayer = true
-        sendAction(on: .leftMouseDown)
-        target = self
-        action = #selector(showColorMenu(_:))
-        setAccessibilityLabel("Annotation Color")
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: 32, height: 26)
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard isEnabled, alphaValue > 0.01 else { return nil }
-        return super.hitTest(point)
-    }
-
-    @objc private func showColorMenu(_ sender: Any?) {
-        guard isEnabled, let popupMenu else { return }
-        popupMenu.popUp(
-            positioning: nil,
-            at: NSPoint(x: 0, y: bounds.height + 4),
-            in: self
-        )
-    }
-}
-
 private final class ReaderChromeHostingView<Content: View>: NSHostingView<Content> {
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -208,9 +169,7 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
     private var actions: [ReaderToolbarAction] = []
     private var annotationTool: AnnotationTool
     private var colorRevision: Int
-    private(set) var colorToolbarItem: NSToolbarItem?
-    private var colorToolbarButton: ToolbarColorSwatchButton?
-    private var isColorToolbarVisible = false
+    private(set) var colorToolbarItem: NSMenuToolbarItem?
     private let colorMenuTarget = ToolbarColorMenuTarget()
     private let widthPersister: SplitViewWidthPersister
     private var collapsingItemIDs: Set<ObjectIdentifier> = []
@@ -220,8 +179,6 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
     private var didSetInitialWidths = false
     private var didAutoCollapseForNarrowWidth = false
     private var reportedChromeHeight: CGFloat?
-
-    var colorSwatchButtonForTesting: NSButton? { colorToolbarButton }
 
     private var toolColorID: NSToolbarItem.Identifier { .init("annotview.annotationColor") }
     private var toolsID: NSToolbarItem.Identifier { .init("annotview.annotationTools") }
@@ -304,7 +261,7 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
         if self.annotationTool != annotationTool || self.colorRevision != colorRevision {
             self.annotationTool = annotationTool
             self.colorRevision = colorRevision
-            refreshColorToolbarItem(animated: true)
+            refreshColorToolbarItem()
         }
         isSyncing = true
         setCollapsed(!sidebarVisible, for: sidebarItem)
@@ -461,14 +418,12 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
             )
         }
         if identifier == toolColorID {
-            let item = NSToolbarItem(itemIdentifier: identifier)
-            let button = ToolbarColorSwatchButton(frame: NSRect(x: 0, y: 0, width: 32, height: 26))
-            item.isBordered = false
-            item.view = button
+            let item = NSMenuToolbarItem(itemIdentifier: identifier)
+            item.isBordered = true
+            item.showsIndicator = false
             item.label = "Annotation Color"
             colorToolbarItem = item
-            colorToolbarButton = button
-            refreshColorToolbarItem(animated: false)
+            refreshColorToolbarItem()
             return item
         }
         let item = NSToolbarItem(itemIdentifier: identifier)
@@ -504,85 +459,45 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
         return item
     }
 
-    private func refreshColorToolbarItem(animated: Bool) {
-        guard let item = colorToolbarItem, let button = colorToolbarButton else { return }
-        let shouldShow = annotationTool.annotationKind != nil
-        let wasVisible = isColorToolbarVisible
-        isColorToolbarVisible = shouldShow
-
-        if let kind = annotationTool.annotationKind {
-            let current = AnnotationColorMemory.shared.color(for: kind)
-            let nextImage = Self.swatchImage(for: current, diameter: 14)
-            if animated, wasVisible, !ReaderMotion.systemReduceMotion, button.image != nil {
-                let transition = CATransition()
-                transition.type = .fade
-                transition.duration = ReaderMotion.quick
-                transition.timingFunction = ReaderMotion.easeOutTimingFunction()
-                button.layer?.add(transition, forKey: "annotview.swatchCrossfade")
-            }
-            button.image = nextImage
-            let tooltip = "Choose \(annotationTool.label.lowercased()) color"
-            button.toolTip = tooltip
-            item.toolTip = tooltip
-
-            let menu = NSMenu()
-            menu.autoenablesItems = false
-            colorMenuTarget.onSelect = { presetColor in
-                let alpha: CGFloat = kind == .highlight ? 0.4 : 1.0
-                let next = Annotation.Color(
-                    red: presetColor.red,
-                    green: presetColor.green,
-                    blue: presetColor.blue,
-                    alpha: alpha
-                )
-                AnnotationColorMemory.shared.set(next, for: kind)
-            }
-            for preset in ToolbarColorMenuTarget.presets {
-                let menuItem = NSMenuItem(
-                    title: preset.name,
-                    action: #selector(ToolbarColorMenuTarget.select(_:)),
-                    keyEquivalent: ""
-                )
-                menuItem.target = colorMenuTarget
-                menuItem.representedObject = preset.color
-                menuItem.image = Self.swatchImage(for: preset.color, diameter: 12)
-                let matches = abs(current.red - preset.color.red) < 0.02
-                    && abs(current.green - preset.color.green) < 0.02
-                    && abs(current.blue - preset.color.blue) < 0.02
-                menuItem.state = matches ? .on : .off
-                menu.addItem(menuItem)
-            }
-            button.popupMenu = menu
-        } else {
-            button.toolTip = nil
-            item.toolTip = nil
-            button.popupMenu = nil
+    private func refreshColorToolbarItem() {
+        guard let item = colorToolbarItem else { return }
+        guard let kind = annotationTool.annotationKind else {
+            item.isHidden = true
+            return
         }
-
-        // Keep the toolbar slot stable (never toggle item.isHidden) so switching tools
-        // fades the color control in/out smoothly without popping toolbar layout.
         item.isHidden = false
-        item.isEnabled = shouldShow
-        button.isEnabled = shouldShow
-        button.setAccessibilityElement(shouldShow)
+        let current = AnnotationColorMemory.shared.color(for: kind)
+        item.image = Self.swatchImage(for: current, diameter: 14)
+        item.toolTip = "Choose \(annotationTool.label.lowercased()) color"
 
-        let targetAlpha: CGFloat = shouldShow ? 1.0 : 0.0
-        let shouldAnimateVisibility = animated
-            && view.window != nil
-            && !ReaderMotion.systemReduceMotion
-            && abs(button.alphaValue - targetAlpha) > 0.001
-
-        if shouldAnimateVisibility {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = shouldShow ? ReaderMotion.normal : ReaderMotion.fadeOut
-                context.timingFunction = shouldShow
-                    ? ReaderMotion.easeOutTimingFunction()
-                    : ReaderMotion.easeInOutTimingFunction()
-                button.animator().alphaValue = targetAlpha
-            }
-        } else {
-            button.alphaValue = targetAlpha
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        colorMenuTarget.onSelect = { presetColor in
+            let alpha: CGFloat = kind == .highlight ? 0.4 : 1.0
+            let next = Annotation.Color(
+                red: presetColor.red,
+                green: presetColor.green,
+                blue: presetColor.blue,
+                alpha: alpha
+            )
+            AnnotationColorMemory.shared.set(next, for: kind)
         }
+        for preset in ToolbarColorMenuTarget.presets {
+            let menuItem = NSMenuItem(
+                title: preset.name,
+                action: #selector(ToolbarColorMenuTarget.select(_:)),
+                keyEquivalent: ""
+            )
+            menuItem.target = colorMenuTarget
+            menuItem.representedObject = preset.color
+            menuItem.image = Self.swatchImage(for: preset.color, diameter: 12)
+            let matches = abs(current.red - preset.color.red) < 0.02
+                && abs(current.green - preset.color.green) < 0.02
+                && abs(current.blue - preset.color.blue) < 0.02
+            menuItem.state = matches ? .on : .off
+            menu.addItem(menuItem)
+        }
+        item.menu = menu
     }
 
     static func swatchImage(for color: Annotation.Color, diameter: CGFloat) -> NSImage {
