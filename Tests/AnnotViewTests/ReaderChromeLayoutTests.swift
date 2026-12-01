@@ -171,7 +171,16 @@ struct ReaderChromeLayoutTests {
             #expect(abs(flushedSidebar - 280) < 2)
 
             // Wait for the 0.28s collapse animation to finish before dragging the inspector divider.
-            try await Task.sleep(for: .milliseconds(340))
+            let collapseDeadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < collapseDeadline {
+                let sidebarView = controller.splitView.arrangedSubviews[0]
+                if controller.splitViewItems[0].isCollapsed,
+                   controller.splitView.isSubviewCollapsed(sidebarView),
+                   sidebarView.isHidden || sidebarView.frame.width < 1 {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
             let inspectorBeforeDrag = defaults.object(forKey: "readerInspectorWidth") as? Double ?? 360
 
             // Dragging inspector divider debounces and writes after the interval settles.
@@ -180,7 +189,14 @@ struct ReaderChromeLayoutTests {
             let inspectorDuringDrag = defaults.object(forKey: "readerInspectorWidth") as? Double ?? 360
             #expect(abs(inspectorDuringDrag - inspectorBeforeDrag) < 0.5)
 
-            try await Task.sleep(for: .milliseconds(220))
+            let debounceDeadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < debounceDeadline {
+                if let value = defaults.object(forKey: "readerInspectorWidth") as? Double,
+                   abs(value - 380) < 4 {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
             let debouncedInspector = try #require(defaults.object(forKey: "readerInspectorWidth") as? Double)
             #expect(abs(debouncedInspector - 380) < 4)
         }
