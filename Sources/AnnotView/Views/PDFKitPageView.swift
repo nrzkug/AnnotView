@@ -123,17 +123,10 @@ struct PDFKitPageView: NSViewRepresentable {
         if view.lastZoomRequestID != zoomRequestID {
             view.lastZoomRequestID = zoomRequestID
             switch zoomAction {
-            case .inwards: view.zoomIn(nil)
-            case .outwards: view.zoomOut(nil)
-            case .actualSize:
-                view.autoScales = false
-                view.scaleFactor = 1
-            case .fitPage:
-                view.autoScales = false
-                let fittedScale = view.scaleFactorForSizeToFit
-                if fittedScale.isFinite, fittedScale > 0 {
-                    view.scaleFactor = fittedScale
-                }
+            case .inwards: view.animatedZoomIn()
+            case .outwards: view.animatedZoomOut()
+            case .actualSize: view.animatedZoomActualSize()
+            case .fitPage: view.animatedZoomFitPage()
             }
         }
 
@@ -160,6 +153,7 @@ struct PDFKitPageView: NSViewRepresentable {
 
         if !handledAnnotationNavigation,
            !handledSearchNavigation,
+           (explicitPageNavigation || !view.isViewportGlideActive),
            let targetPage = document.page(at: selectedPageIndex) {
             let currentPageIndex = view.currentPage.flatMap(document.validPageIndex(for:))
             let needsJump = explicitPageNavigation
@@ -167,11 +161,15 @@ struct PDFKitPageView: NSViewRepresentable {
                 || context.coordinator.lastObservedPageIndex != selectedPageIndex
             if needsJump {
                 context.coordinator.lastObservedPageIndex = selectedPageIndex
-                let topDestination = PDFDestination(
-                    page: targetPage,
-                    at: CGPoint(x: 0, y: targetPage.bounds(for: view.displayBox).maxY)
-                )
-                view.go(to: topDestination)
+                if documentChanged {
+                    let topDestination = PDFDestination(
+                        page: targetPage,
+                        at: CGPoint(x: 0, y: targetPage.bounds(for: view.displayBox).maxY)
+                    )
+                    view.go(to: topDestination)
+                } else {
+                    view.glideToPageTop(targetPage)
+                }
             }
         }
     }
@@ -203,18 +201,31 @@ struct PDFKitPageView: NSViewRepresentable {
             self.selectedPageIndex = selectedPageIndex
         }
 
-        func observe(_ view: PDFView) {
+        func observe(_ view: AnnotationPDFView) {
+            view.onViewportGlideSettled = { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.syncObservedPage(from: view)
+            }
             observer = NotificationCenter.default.addObserver(
                 forName: .PDFViewPageChanged,
                 object: view,
                 queue: .main
             ) { [weak self, weak view] _ in
                 Task { @MainActor [weak self, weak view] in
-                    guard let self, let view, let page = view.currentPage,
-                          let pageIndex = view.document?.validPageIndex(for: page) else { return }
-                    self.lastObservedPageIndex = pageIndex
-                    self.selectedPageIndex.wrappedValue = pageIndex
+                    guard let self, let view else { return }
+                    // Avoid intermediate page flicker while gliding across multiple pages.
+                    guard !view.isViewportGlideActive else { return }
+                    self.syncObservedPage(from: view)
                 }
+            }
+        }
+
+        private func syncObservedPage(from view: PDFView) {
+            guard let page = view.currentPage,
+                  let pageIndex = view.document?.validPageIndex(for: page) else { return }
+            self.lastObservedPageIndex = pageIndex
+            if self.selectedPageIndex.wrappedValue != pageIndex {
+                self.selectedPageIndex.wrappedValue = pageIndex
             }
         }
 

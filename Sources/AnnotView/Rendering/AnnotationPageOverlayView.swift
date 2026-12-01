@@ -26,6 +26,14 @@ final class AnnotationPageOverlayView: NSView {
             }
         }
     }
+    var transientHighlightAlpha: CGFloat = 1.0 {
+        didSet {
+            guard abs(oldValue - transientHighlightAlpha) > 0.0005 else { return }
+            if affectsPage(transientAnnotationID) {
+                markNeedsDisplay()
+            }
+        }
+    }
     var selectedAnnotationID: UUID? {
         didSet {
             guard oldValue != selectedAnnotationID else { return }
@@ -55,7 +63,8 @@ final class AnnotationPageOverlayView: NSView {
         annotations: [Annotation],
         hoveredAnnotationID: UUID?,
         transientAnnotationID: UUID?,
-        selectedAnnotationID: UUID?
+        selectedAnnotationID: UUID?,
+        transientHighlightAlpha: CGFloat = 1.0
     ) {
         self.pdfView = pdfView
         self.page = page
@@ -65,6 +74,7 @@ final class AnnotationPageOverlayView: NSView {
         self.hoveredAnnotationID = hoveredAnnotationID
         self.transientAnnotationID = transientAnnotationID
         self.selectedAnnotationID = selectedAnnotationID
+        self.transientHighlightAlpha = transientHighlightAlpha
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
@@ -99,11 +109,18 @@ final class AnnotationPageOverlayView: NSView {
            let selected = annotations.last(where: { $0.id == selectedID }) {
             AnnotationOverlayRenderer.drawSelection(for: selected, context: context)
         }
-        let emphasizedID = hoveredAnnotationID ?? transientAnnotationID
-        if let emphasizedID,
-           annotationIDs.contains(emphasizedID),
-           let emphasized = annotations.last(where: { $0.id == emphasizedID }) {
-            AnnotationOverlayRenderer.drawHover(for: emphasized, context: context)
+        if let hoveredID = hoveredAnnotationID,
+           annotationIDs.contains(hoveredID),
+           let hovered = annotations.last(where: { $0.id == hoveredID }) {
+            AnnotationOverlayRenderer.drawHover(for: hovered, context: context)
+        } else if let transientID = transientAnnotationID,
+                  transientHighlightAlpha > 0.001,
+                  annotationIDs.contains(transientID),
+                  let transient = annotations.last(where: { $0.id == transientID }) {
+            context.saveGState()
+            context.setAlpha(min(max(transientHighlightAlpha, 0), 1))
+            AnnotationOverlayRenderer.drawHover(for: transient, context: context)
+            context.restoreGState()
         }
         context.restoreGState()
     }

@@ -4,8 +4,16 @@ import PDFKit
 final class AnnotationInteractionController {
     private let onHoveredAnnotationChanged: @MainActor (UUID?) -> Void
     private let onTransientAnnotationChanged: @MainActor (UUID?) -> Void
+    private let onTransientOpacityChanged: (@MainActor (CGFloat) -> Void)?
     private var hoverPresentationTask: Task<Void, Never>?
     private var transientHighlightTask: Task<Void, Never>?
+
+    /// Hold duration before the transient highlight begins fading out.
+    var transientHoldDuration: Duration = .milliseconds(1_800)
+    /// Fade-out duration for the transient highlight (`ReaderMotion.fadeOut` = 140ms).
+    var transientFadeOutDuration: TimeInterval = ReaderMotion.fadeOut
+    /// Optional test override for `ReaderMotion.systemReduceMotion`.
+    var reduceMotionOverride: Bool?
 
     private(set) var hoveredAnnotationID: UUID? {
         didSet {
@@ -19,13 +27,21 @@ final class AnnotationInteractionController {
             onTransientAnnotationChanged(transientAnnotationID)
         }
     }
+    private(set) var transientOpacity: CGFloat = 0 {
+        didSet {
+            guard abs(oldValue - transientOpacity) > 0.0005 else { return }
+            onTransientOpacityChanged?(transientOpacity)
+        }
+    }
 
     init(
         onHoveredAnnotationChanged: @escaping @MainActor (UUID?) -> Void,
-        onTransientAnnotationChanged: @escaping @MainActor (UUID?) -> Void
+        onTransientAnnotationChanged: @escaping @MainActor (UUID?) -> Void,
+        onTransientOpacityChanged: (@MainActor (CGFloat) -> Void)? = nil
     ) {
         self.onHoveredAnnotationChanged = onHoveredAnnotationChanged
         self.onTransientAnnotationChanged = onTransientAnnotationChanged
+        self.onTransientOpacityChanged = onTransientOpacityChanged
     }
 
     /// Short enough to feel immediate, long enough that sweeping the pointer
@@ -92,11 +108,41 @@ final class AnnotationInteractionController {
               !AnnotationOverlayRenderer.quadrilaterals(from: annotation).isEmpty else { return }
 
         transientHighlightTask?.cancel()
+        transientOpacity = 1.0
         transientAnnotationID = annotation.id
+        let holdDuration = transientHoldDuration
+        let fadeDuration = transientFadeOutDuration
+        let reduceMotion = reduceMotionOverride ?? ReaderMotion.systemReduceMotion
+
         transientHighlightTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1_800))
-            guard !Task.isCancelled, self?.transientAnnotationID == annotation.id else { return }
-            self?.transientAnnotationID = nil
+            try? await Task.sleep(for: holdDuration)
+            guard let self, !Task.isCancelled, self.transientAnnotationID == annotation.id else { return }
+
+            if reduceMotion || fadeDuration <= 0 {
+                self.transientOpacity = 0
+                self.transientAnnotationID = nil
+                return
+            }
+
+            let clock = ContinuousClock()
+            let fadeStart = clock.now
+            let frameInterval: Duration = .milliseconds(16)
+            while !Task.isCancelled, self.transientAnnotationID == annotation.id {
+                let elapsed = fadeStart.duration(to: clock.now)
+                let seconds = Double(elapsed.components.seconds)
+                    + Double(elapsed.components.attoseconds) * 1e-18
+                let progress = min(1.0, max(0.0, seconds / fadeDuration))
+                // Smooth ease-out fade from 1.0 -> 0.0 over ReaderMotion.fadeOut (140ms).
+                let eased = 1.0 - pow(1.0 - progress, 2.0)
+                self.transientOpacity = CGFloat(max(0.0, 1.0 - eased))
+                if progress >= 1.0 {
+                    break
+                }
+                try? await Task.sleep(for: frameInterval)
+            }
+            guard !Task.isCancelled, self.transientAnnotationID == annotation.id else { return }
+            self.transientOpacity = 0
+            self.transientAnnotationID = nil
         }
     }
 
@@ -106,6 +152,7 @@ final class AnnotationInteractionController {
         }
         if let transientAnnotationID, !availableAnnotationIDs.contains(transientAnnotationID) {
             transientHighlightTask?.cancel()
+            transientOpacity = 0
             self.transientAnnotationID = nil
         }
     }
@@ -114,6 +161,7 @@ final class AnnotationInteractionController {
         hoverPresentationTask?.cancel()
         transientHighlightTask?.cancel()
         hoveredAnnotationID = nil
+        transientOpacity = 0
         transientAnnotationID = nil
     }
 }

@@ -1,5 +1,21 @@
 import AppKit
 import PDFKit
+import QuartzCore
+
+/// Weak trampoline for `CADisplayLink` so `AnnotationPDFView` is never retained
+/// by an active display link.
+@MainActor
+private final class DisplayLinkProxy: NSObject {
+    private let handler: @MainActor (CFTimeInterval) -> Void
+
+    init(handler: @escaping @MainActor (CFTimeInterval) -> Void) {
+        self.handler = handler
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        handler(CACurrentMediaTime())
+    }
+}
 
 /// PDFKit draws only page content; this subclass paints engine-neutral annotations on top.
 final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
@@ -88,7 +104,45 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     /// coordinates would shrink the threshold as the document zooms out and
     /// swallow ordinary clicks as annotation moves.
     private static let annotationDragThreshold: CGFloat = 4
+    private static let zoomStepMultiplier: CGFloat = 1.25
     private let pageOverlayViews = NSHashTable<AnnotationPageOverlayView>.weakObjects()
+
+    // MARK: - Smooth Viewport Glide & Zoom State
+
+    /// Optional test override for `ReaderMotion.systemReduceMotion`.
+    var reduceMotionOverride: Bool?
+    var isReduceMotionEnabled: Bool {
+        reduceMotionOverride ?? ReaderMotion.systemReduceMotion
+    }
+
+    /// Called once a programmatic viewport glide settles at its target.
+    var onViewportGlideSettled: (@MainActor () -> Void)?
+
+    private var viewportGlide: CriticallyDampedGlide?
+    private var viewportGlideStartTime: CFTimeInterval = 0
+    private var viewportGlideCompletion: (@MainActor () -> Void)?
+    private var viewportGlideDisplayLink: CADisplayLink?
+    private var viewportGlideFallbackTimer: Timer?
+
+    var isViewportGlideActive: Bool { viewportGlide != nil }
+    var viewportGlideTarget: CGPoint? { viewportGlide?.target }
+
+    private struct ZoomAnimationState {
+        let startScale: CGFloat
+        let targetScale: CGFloat
+        let startTime: CFTimeInterval
+        let duration: TimeInterval
+        weak var anchorPage: PDFPage?
+        let anchorPagePoint: CGPoint?
+        let fallbackNormalizedCenter: CGPoint?
+    }
+
+    private var zoomAnimation: ZoomAnimationState?
+    private var zoomDisplayLink: CADisplayLink?
+    private var zoomFallbackTimer: Timer?
+
+    var isZoomAnimationActive: Bool { zoomAnimation != nil }
+    var targetZoomScaleFactor: CGFloat? { zoomAnimation?.targetScale }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -127,7 +181,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         }
     }
     private lazy var popoverCoordinator = AnnotationPopoverCoordinator(hostView: self)
-    private lazy var interactionController = AnnotationInteractionController(
+    private lazy var interactionController: AnnotationInteractionController = AnnotationInteractionController(
         onHoveredAnnotationChanged: { [weak self] annotationID in
             guard let self else { return }
             for overlay in self.pageOverlayViews.allObjects where overlay.containsAnnotation(overlay.hoveredAnnotationID) || overlay.containsAnnotation(annotationID) {
@@ -136,8 +190,16 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         },
         onTransientAnnotationChanged: { [weak self] annotationID in
             guard let self else { return }
+            let alpha = self.interactionController.transientOpacity
             for overlay in self.pageOverlayViews.allObjects where overlay.containsAnnotation(overlay.transientAnnotationID) || overlay.containsAnnotation(annotationID) {
+                overlay.transientHighlightAlpha = alpha
                 overlay.transientAnnotationID = annotationID
+            }
+        },
+        onTransientOpacityChanged: { [weak self] opacity in
+            guard let self, let transientID = self.interactionController.transientAnnotationID else { return }
+            for overlay in self.pageOverlayViews.allObjects where overlay.containsAnnotation(transientID) {
+                overlay.transientHighlightAlpha = opacity
             }
         }
     )
@@ -190,11 +252,23 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         dragState = nil
         pendingMarkupClick = nil
         lastTextProbe = nil
+        cancelViewportGlide()
+        cancelZoomAnimation()
         interactionController.reset()
         popoverCoordinator.reset()
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            cancelViewportGlide()
+            cancelZoomAnimation()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     func stopObservingDocumentScrolling() {
+        cancelViewportGlide()
+        cancelZoomAnimation()
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
         scrollObserver = nil
         observedClipView = nil
@@ -232,7 +306,8 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             annotations: overlayAnnotations[pageIndex] ?? [],
             hoveredAnnotationID: interactionController.hoveredAnnotationID,
             transientAnnotationID: interactionController.transientAnnotationID,
-            selectedAnnotationID: selectedAnnotationID
+            selectedAnnotationID: selectedAnnotationID,
+            transientHighlightAlpha: interactionController.transientOpacity
         )
         pageOverlayViews.add(overlay)
         return overlay
@@ -338,6 +413,17 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         // overwrite the split divider's resize cursor after AppKit sets it.
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        cancelViewportGlide()
+        super.scrollWheel(with: event)
+    }
+
+    override func magnify(with event: NSEvent) {
+        cancelViewportGlide()
+        cancelZoomAnimation()
+        super.magnify(with: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let viewPoint = convert(event.locationInWindow, from: nil)
         suppressesMarkupOnMouseUp = false
@@ -347,6 +433,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             window.performDrag(with: event)
             return
         }
+        cancelViewportGlide()
         if let target = annotationTarget(at: viewPoint) {
             interactionController.cancelPendingHoverPresentation()
             if target.annotation.kind == .highlight
@@ -411,6 +498,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     }
 
     override func mouseDragged(with event: NSEvent) {
+        cancelViewportGlide()
         if let pending = pendingMarkupClick {
             let viewPoint = convert(event.locationInWindow, from: nil)
             if hypot(
@@ -678,13 +766,12 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         pulseFocusHalo(for: annotation)
     }
 
-    private func pulseFocusHalo(for annotation: Annotation) {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              let page = document?.page(at: annotation.pageIndex),
-              let documentView else { return }
-
-        documentView.wantsLayer = true
-        let viewRect = convert(annotation.bounds, from: page)
+    /// Computes the document-view target rect for a focus halo anchored to
+    /// `AnnotationOverlayRenderer.anchorBounds(for:)`.
+    func focusHaloRect(for annotation: Annotation, on page: PDFPage) -> CGRect? {
+        guard let documentView else { return nil }
+        let anchorRect = AnnotationOverlayRenderer.anchorBounds(for: annotation)
+        let viewRect = convert(anchorRect, from: page)
         var targetRect = documentView.convert(viewRect, from: self).insetBy(dx: -6, dy: -6)
         if targetRect.width < 24 {
             targetRect = targetRect.insetBy(dx: -(24 - targetRect.width) / 2, dy: 0)
@@ -692,6 +779,56 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         if targetRect.height < 24 {
             targetRect = targetRect.insetBy(dx: 0, dy: -(24 - targetRect.height) / 2)
         }
+        return targetRect
+    }
+
+    /// Two-phase focus halo animation: crisp 65ms attack (`0 → 0.95`) followed
+    /// by a smooth ~420ms release with a subtle `0.96 → 1.05` expansion.
+    static func makeFocusHaloAnimationGroup() -> CAAnimationGroup {
+        let attackDuration = ReaderMotion.fadeIn
+        let releaseDuration = ReaderMotion.scene
+        let totalDuration = attackDuration + releaseDuration
+        let attackKeyTime = NSNumber(value: attackDuration / totalDuration)
+
+        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+        scale.values = [0.96, 1.01, 1.05]
+        scale.keyTimes = [0.0, attackKeyTime, 1.0]
+        scale.timingFunctions = [
+            ReaderMotion.easeOutTimingFunction(),
+            ReaderMotion.easeOutTimingFunction()
+        ]
+
+        let opacity = CAKeyframeAnimation(keyPath: "opacity")
+        opacity.values = [0.0, 0.95, 0.0]
+        opacity.keyTimes = [0.0, attackKeyTime, 1.0]
+        opacity.timingFunctions = [
+            ReaderMotion.easeOutTimingFunction(),
+            ReaderMotion.easeInOutTimingFunction()
+        ]
+
+        let lineWidth = CAKeyframeAnimation(keyPath: "lineWidth")
+        lineWidth.values = [1.8, 2.5, 1.0]
+        lineWidth.keyTimes = [0.0, attackKeyTime, 1.0]
+        lineWidth.timingFunctions = [
+            ReaderMotion.easeOutTimingFunction(),
+            ReaderMotion.easeOutTimingFunction()
+        ]
+
+        let group = CAAnimationGroup()
+        group.animations = [scale, opacity, lineWidth]
+        group.duration = totalDuration
+        group.fillMode = .forwards
+        group.isRemovedOnCompletion = true
+        return group
+    }
+
+    private func pulseFocusHalo(for annotation: Annotation) {
+        guard !isReduceMotionEnabled,
+              let page = document?.page(at: annotation.pageIndex),
+              let documentView,
+              let targetRect = focusHaloRect(for: annotation, on: page) else { return }
+
+        documentView.wantsLayer = true
 
         let halo = CAShapeLayer()
         halo.bounds = CGRect(origin: .zero, size: targetRect.size)
@@ -704,24 +841,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
 
         documentView.layer?.addSublayer(halo)
 
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 1.0
-        scale.toValue = 1.08
-
-        let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 0.9
-        opacity.toValue = 0.0
-
-        let lineWidth = CABasicAnimation(keyPath: "lineWidth")
-        lineWidth.fromValue = 2.5
-        lineWidth.toValue = 1.0
-
-        let group = CAAnimationGroup()
-        group.animations = [scale, opacity, lineWidth]
-        group.duration = 0.45
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        group.fillMode = .forwards
-        group.isRemovedOnCompletion = true
+        let group = Self.makeFocusHaloAnimationGroup()
 
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak halo] in
@@ -731,33 +851,286 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         CATransaction.commit()
     }
 
+    // MARK: - Interruptible Lens-Pull Viewport Glide
+
+    /// Long-distance sanity: for jumps exceeding 4× viewport height, pre-position
+    /// to within 2.5× viewport height so far jumps feel brisk rather than dizzying.
+    static func adjustedGlideStart(
+        from currentOrigin: CGPoint,
+        to targetOrigin: CGPoint,
+        viewportHeight: CGFloat
+    ) -> CGPoint {
+        guard viewportHeight > 0 else { return currentOrigin }
+        let dx = targetOrigin.x - currentOrigin.x
+        let dy = targetOrigin.y - currentOrigin.y
+        let distance = hypot(dx, dy)
+        let maxDirectDistance = viewportHeight * 4.0
+        guard distance > maxDirectDistance, distance > 0 else {
+            return currentOrigin
+        }
+        let approachDistance = viewportHeight * 2.5
+        let ux = (currentOrigin.x - targetOrigin.x) / distance
+        let uy = (currentOrigin.y - targetOrigin.y) / distance
+        return CGPoint(
+            x: targetOrigin.x + ux * approachDistance,
+            y: targetOrigin.y + uy * approachDistance
+        )
+    }
+
+    static func glideDuration(forDistance distance: CGFloat, viewportHeight: CGFloat) -> TimeInterval {
+        guard viewportHeight > 0 else { return ReaderMotion.scene }
+        let ratio = min(1.0, max(0.0, Double(distance / (viewportHeight * 1.5))))
+        return ReaderMotion.panel + (ReaderMotion.scene - ReaderMotion.panel) * ratio
+    }
+
+    private func ensureDocumentLayoutIfNeeded() {
+        if documentView == nil || documentView?.bounds.isEmpty == true {
+            layoutDocumentView()
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func constrainedScrollOrigin(_ desired: CGPoint) -> CGPoint {
+        guard let documentView else { return desired }
+        if let clipView = documentView.enclosingScrollView?.contentView {
+            return clipView.constrainBoundsRect(
+                NSRect(origin: desired, size: clipView.bounds.size)
+            ).origin
+        }
+        let visibleSize = documentView.visibleRect.size
+        let maximumX = max(0, documentView.bounds.width - visibleSize.width)
+        let maximumY = max(0, documentView.bounds.height - visibleSize.height)
+        return CGPoint(
+            x: min(max(0, desired.x), maximumX),
+            y: min(max(0, desired.y), maximumY)
+        )
+    }
+
+    private func applyScrollOrigin(_ origin: CGPoint) {
+        guard let documentView else { return }
+        if let scrollView = documentView.enclosingScrollView {
+            let clipView = scrollView.contentView
+            clipView.setBoundsOrigin(origin)
+            scrollView.reflectScrolledClipView(clipView)
+        } else {
+            documentView.scroll(origin)
+        }
+    }
+
+    private func currentScrollOrigin() -> CGPoint {
+        if let clipView = documentView?.enclosingScrollView?.contentView {
+            return clipView.bounds.origin
+        }
+        return documentView?.visibleRect.origin ?? .zero
+    }
+
+    private func centeredOrigin(forPagePoint pagePoint: CGPoint, on page: PDFPage) -> CGPoint? {
+        ensureDocumentLayoutIfNeeded()
+        guard let documentView else { return nil }
+        let pointInPDFView = convert(pagePoint, from: page)
+        let pointInDocument = documentView.convert(pointInPDFView, from: self)
+        guard pointInDocument.x.isFinite, pointInDocument.y.isFinite else { return nil }
+
+        let visibleSize = documentView.enclosingScrollView?.contentView.bounds.size
+            ?? documentView.visibleRect.size
+        let targetX = pointInDocument.x - visibleSize.width / 2
+        let targetY: CGFloat
+        if documentView.isFlipped {
+            targetY = pointInDocument.y - (visibleSize.height + topContentInset) / 2
+        } else {
+            targetY = pointInDocument.y - (visibleSize.height - topContentInset) / 2
+        }
+        return constrainedScrollOrigin(CGPoint(x: targetX, y: targetY))
+    }
+
+    private func pageTopOrigin(for page: PDFPage) -> CGPoint? {
+        ensureDocumentLayoutIfNeeded()
+        guard let documentView else { return nil }
+        let pageBounds = page.bounds(for: displayBox)
+        let topLeftInSelf = convert(CGPoint(x: pageBounds.minX, y: pageBounds.maxY), from: page)
+        let bottomRightInSelf = convert(CGPoint(x: pageBounds.maxX, y: pageBounds.minY), from: page)
+        let topLeftInDoc = documentView.convert(topLeftInSelf, from: self)
+        let bottomRightInDoc = documentView.convert(bottomRightInSelf, from: self)
+        guard topLeftInDoc.x.isFinite, topLeftInDoc.y.isFinite,
+              bottomRightInDoc.x.isFinite, bottomRightInDoc.y.isFinite else { return nil }
+
+        let visibleSize = documentView.enclosingScrollView?.contentView.bounds.size
+            ?? documentView.visibleRect.size
+        let pageMidX = (topLeftInDoc.x + bottomRightInDoc.x) / 2
+        let targetX = pageMidX - visibleSize.width / 2
+        let targetY: CGFloat
+        if documentView.isFlipped {
+            let pageTopY = min(topLeftInDoc.y, bottomRightInDoc.y)
+            targetY = pageTopY - topContentInset
+        } else {
+            let pageTopY = max(topLeftInDoc.y, bottomRightInDoc.y)
+            targetY = pageTopY - (visibleSize.height - topContentInset)
+        }
+        return constrainedScrollOrigin(CGPoint(x: targetX, y: targetY))
+    }
+
+    func glideViewport(
+        to rawTarget: CGPoint,
+        duration: TimeInterval? = nil,
+        completion: @escaping @MainActor () -> Void = {}
+    ) {
+        let targetOrigin = constrainedScrollOrigin(rawTarget)
+        let currentOrigin = currentScrollOrigin()
+        let viewportHeight = documentView?.enclosingScrollView?.contentView.bounds.height
+            ?? documentView?.visibleRect.height
+            ?? bounds.height
+
+        let dx = targetOrigin.x - currentOrigin.x
+        let dy = targetOrigin.y - currentOrigin.y
+        let distance = hypot(dx, dy)
+
+        // Snap immediately when Reduce Motion is enabled or already at the target.
+        if isReduceMotionEnabled || distance <= CGFloat(ViewportGlideMath.positionTolerance) {
+            stopViewportGlideTimers()
+            viewportGlide = nil
+            viewportGlideCompletion = nil
+            applyScrollOrigin(targetOrigin)
+            completion()
+            onViewportGlideSettled?()
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        let resolvedDuration = duration ?? Self.glideDuration(forDistance: distance, viewportHeight: viewportHeight)
+        let maxDirectDistance = max(viewportHeight, 1) * 4.0
+
+        if var activeGlide = viewportGlide, viewportHeight <= 0 || distance <= maxDirectDistance {
+            // Mid-glide retarget: preserve instantaneous velocity for zero-lurch transitions.
+            let elapsed = max(0, now - viewportGlideStartTime)
+            activeGlide.retarget(to: targetOrigin, at: elapsed, duration: resolvedDuration)
+            viewportGlide = activeGlide
+            viewportGlideStartTime = now
+            viewportGlideCompletion = completion
+            startViewportGlideDriverIfNeeded()
+            return
+        }
+
+        // Far jump (> 4× viewport height): pre-position to ~2.5× viewport height
+        // and smoothly glide the final approach.
+        let startOrigin: CGPoint
+        if viewportHeight > 0, distance > maxDirectDistance {
+            let prepositioned = constrainedScrollOrigin(
+                Self.adjustedGlideStart(
+                    from: currentOrigin,
+                    to: targetOrigin,
+                    viewportHeight: viewportHeight
+                )
+            )
+            applyScrollOrigin(prepositioned)
+            startOrigin = prepositioned
+        } else {
+            startOrigin = currentOrigin
+        }
+
+        viewportGlide = CriticallyDampedGlide(
+            from: startOrigin,
+            to: targetOrigin,
+            velocity: .zero,
+            duration: resolvedDuration
+        )
+        viewportGlideStartTime = now
+        viewportGlideCompletion = completion
+        startViewportGlideDriverIfNeeded()
+    }
+
+    func stepViewportGlide(at now: CFTimeInterval = CACurrentMediaTime()) {
+        guard let glide = viewportGlide else {
+            stopViewportGlideTimers()
+            return
+        }
+        let elapsed = max(0, now - viewportGlideStartTime)
+        let sample = glide.sample(at: elapsed)
+        applyScrollOrigin(constrainedScrollOrigin(sample.point))
+
+        if sample.isFinished {
+            let completion = viewportGlideCompletion
+            stopViewportGlideTimers()
+            viewportGlide = nil
+            viewportGlideCompletion = nil
+            completion?()
+            onViewportGlideSettled?()
+        }
+    }
+
+    func cancelViewportGlide() {
+        guard viewportGlide != nil || viewportGlideDisplayLink != nil || viewportGlideFallbackTimer != nil else {
+            return
+        }
+        stopViewportGlideTimers()
+        viewportGlide = nil
+        viewportGlideCompletion = nil
+    }
+
+    private func startViewportGlideDriverIfNeeded() {
+        guard viewportGlideDisplayLink == nil && viewportGlideFallbackTimer == nil else { return }
+        if window != nil {
+            let proxy = DisplayLinkProxy { [weak self] now in
+                self?.stepViewportGlide(at: now)
+            }
+            let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+            link.add(to: .main, forMode: .common)
+            viewportGlideDisplayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stepViewportGlide()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            viewportGlideFallbackTimer = timer
+        }
+    }
+
+    private func stopViewportGlideTimers() {
+        viewportGlideDisplayLink?.invalidate()
+        viewportGlideDisplayLink = nil
+        viewportGlideFallbackTimer?.invalidate()
+        viewportGlideFallbackTimer = nil
+    }
+
     func center(
         annotation: Annotation,
         on page: PDFPage,
         completion: @escaping @MainActor () -> Void = {}
     ) {
+        let anchorRect = AnnotationOverlayRenderer.anchorBounds(for: annotation)
+        let effectiveRect = anchorRect.isEmpty ? annotation.bounds : anchorRect
+        let pageCenter = CGPoint(x: effectiveRect.midX, y: effectiveRect.midY)
+
+        if let targetOrigin = centeredOrigin(forPagePoint: pageCenter, on: page) {
+            glideViewport(to: targetOrigin, completion: completion)
+            return
+        }
+
+        // Defensive fallback if document layout is unavailable.
         go(to: page)
         layoutDocumentView()
         layoutSubtreeIfNeeded()
-        guard let documentView else { return }
-
-        let pageCenter = CGPoint(
-            x: annotation.bounds.midX,
-            y: annotation.bounds.midY
-        )
-        let pointInPDFView = convert(pageCenter, from: page)
-        let pointInDocument = documentView.convert(pointInPDFView, from: self)
-        let visibleSize = documentView.visibleRect.size
-        let maximumX = max(0, documentView.bounds.width - visibleSize.width)
-        let maximumY = max(0, documentView.bounds.height - visibleSize.height)
-        let targetOrigin = CGPoint(
-            x: min(max(0, pointInDocument.x - visibleSize.width / 2), maximumX),
-            y: min(max(0, pointInDocument.y - visibleSize.height / 2), maximumY)
-        )
-        documentView.scroll(targetOrigin)
-        if let scrollView = documentView.enclosingScrollView {
-            scrollView.reflectScrolledClipView(scrollView.contentView)
+        if let targetOrigin = centeredOrigin(forPagePoint: pageCenter, on: page) {
+            applyScrollOrigin(targetOrigin)
         }
+        completion()
+    }
+
+    /// Smoothly glides the viewport to the top of `page` (used for thumbnail/outline jumps).
+    func glideToPageTop(
+        _ page: PDFPage,
+        completion: @escaping @MainActor () -> Void = {}
+    ) {
+        if let targetOrigin = pageTopOrigin(for: page) {
+            glideViewport(to: targetOrigin, completion: completion)
+            return
+        }
+        let topDestination = PDFDestination(
+            page: page,
+            at: CGPoint(x: 0, y: page.bounds(for: displayBox).maxY)
+        )
+        go(to: topDestination)
         completion()
     }
 
@@ -766,31 +1139,230 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     func focus(searchSelection: PDFSelection) {
         if let page = searchSelection.pages.first {
             let bounds = searchSelection.bounds(for: page)
-            go(to: page)
-            layoutDocumentView()
-            layoutSubtreeIfNeeded()
-            if let documentView, bounds.width > 0 || bounds.height > 0 {
-                let pageCenter = CGPoint(x: bounds.midX, y: bounds.midY)
-                let pointInPDFView = convert(pageCenter, from: page)
-                let pointInDocument = documentView.convert(pointInPDFView, from: self)
-                let visibleSize = documentView.visibleRect.size
-                let maximumX = max(0, documentView.bounds.width - visibleSize.width)
-                let maximumY = max(0, documentView.bounds.height - visibleSize.height)
-                let targetOrigin = CGPoint(
-                    x: min(max(0, pointInDocument.x - visibleSize.width / 2), maximumX),
-                    y: min(max(0, pointInDocument.y - visibleSize.height / 2), maximumY)
-                )
-                documentView.scroll(targetOrigin)
-                if let scrollView = documentView.enclosingScrollView {
-                    scrollView.reflectScrolledClipView(scrollView.contentView)
+            if bounds.width > 0 || bounds.height > 0,
+               let targetOrigin = centeredOrigin(forPagePoint: CGPoint(x: bounds.midX, y: bounds.midY), on: page) {
+                setCurrentSelection(searchSelection, animate: false)
+                glideViewport(to: targetOrigin) { [weak self] in
+                    guard let self else { return }
+                    self.setCurrentSelection(searchSelection, animate: !self.isReduceMotionEnabled)
                 }
-            } else {
-                go(to: searchSelection)
+                return
             }
-        } else {
-            go(to: searchSelection)
         }
-        setCurrentSelection(searchSelection, animate: true)
+        go(to: searchSelection)
+        setCurrentSelection(searchSelection, animate: !isReduceMotionEnabled)
+    }
+
+    // MARK: - Smooth Animated Zoom
+
+    private var effectiveMinScaleFactor: CGFloat {
+        minScaleFactor > 0 ? max(minScaleFactor, 0.1) : 0.25
+    }
+
+    private var effectiveMaxScaleFactor: CGFloat {
+        maxScaleFactor > effectiveMinScaleFactor ? min(maxScaleFactor, 10.0) : 8.0
+    }
+
+    private func clampedScaleFactor(_ scale: CGFloat) -> CGFloat {
+        min(max(scale, effectiveMinScaleFactor), effectiveMaxScaleFactor)
+    }
+
+    private func viewportVisualCenterInSelf() -> CGPoint {
+        let centerY: CGFloat
+        if isFlipped {
+            centerY = (bounds.minY + topContentInset + bounds.maxY) / 2
+        } else {
+            centerY = (bounds.minY + bounds.maxY - topContentInset) / 2
+        }
+        return CGPoint(x: bounds.midX, y: centerY)
+    }
+
+    func fitWidthScaleFactor() -> CGFloat? {
+        guard let page = currentPage ?? document?.page(at: 0) else { return nil }
+        let pageWidth = page.bounds(for: displayBox).width
+        guard pageWidth > 0 else { return nil }
+        let scrollWidth = documentView?.enclosingScrollView?.contentSize.width ?? bounds.width
+        let availableWidth = max(1, scrollWidth - 24)
+        return clampedScaleFactor(availableWidth / pageWidth)
+    }
+
+    func animatedZoomIn() {
+        let baseScale = zoomAnimation?.targetScale ?? scaleFactor
+        animateScaleFactor(to: baseScale * Self.zoomStepMultiplier)
+    }
+
+    func animatedZoomOut() {
+        let baseScale = zoomAnimation?.targetScale ?? scaleFactor
+        animateScaleFactor(to: baseScale / Self.zoomStepMultiplier)
+    }
+
+    func animatedZoomActualSize() {
+        animateScaleFactor(to: 1.0)
+    }
+
+    func animatedZoomFitPage() {
+        let fitted = scaleFactorForSizeToFit
+        guard fitted.isFinite, fitted > 0 else { return }
+        animateScaleFactor(to: fitted)
+    }
+
+    func animatedZoomFitWidth() {
+        guard let fitted = fitWidthScaleFactor(), fitted.isFinite, fitted > 0 else { return }
+        animateScaleFactor(to: fitted)
+    }
+
+    func animateScaleFactor(
+        to rawTargetScale: CGFloat,
+        duration: TimeInterval = ReaderMotion.normal
+    ) {
+        guard rawTargetScale.isFinite, rawTargetScale > 0 else { return }
+        autoScales = false
+        cancelViewportGlide()
+
+        let targetScale = clampedScaleFactor(rawTargetScale)
+        let currentScale = scaleFactor
+
+        // Preserve existing anchor if retargeting mid-zoom; otherwise capture viewport center.
+        let anchorPage: PDFPage?
+        let anchorPagePoint: CGPoint?
+        let fallbackNormalizedCenter: CGPoint?
+        if let existing = zoomAnimation {
+            anchorPage = existing.anchorPage
+            anchorPagePoint = existing.anchorPagePoint
+            fallbackNormalizedCenter = existing.fallbackNormalizedCenter
+        } else {
+            let centerInSelf = viewportVisualCenterInSelf()
+            if let page = page(for: centerInSelf, nearest: true) {
+                anchorPage = page
+                anchorPagePoint = convert(centerInSelf, to: page)
+            } else {
+                anchorPage = nil
+                anchorPagePoint = nil
+            }
+            if let documentView, documentView.bounds.width > 0, documentView.bounds.height > 0 {
+                let centerInDoc = documentView.convert(centerInSelf, from: self)
+                fallbackNormalizedCenter = CGPoint(
+                    x: centerInDoc.x / documentView.bounds.width,
+                    y: centerInDoc.y / documentView.bounds.height
+                )
+            } else {
+                fallbackNormalizedCenter = nil
+            }
+        }
+
+        if isReduceMotionEnabled || duration <= 0 || abs(targetScale - currentScale) <= 0.001 {
+            stopZoomTimers()
+            zoomAnimation = nil
+            scaleFactor = targetScale
+            recenterZoomAnchor(
+                page: anchorPage,
+                pagePoint: anchorPagePoint,
+                fallbackNormalizedCenter: fallbackNormalizedCenter
+            )
+            return
+        }
+
+        zoomAnimation = ZoomAnimationState(
+            startScale: currentScale,
+            targetScale: targetScale,
+            startTime: CACurrentMediaTime(),
+            duration: duration,
+            anchorPage: anchorPage,
+            anchorPagePoint: anchorPagePoint,
+            fallbackNormalizedCenter: fallbackNormalizedCenter
+        )
+        startZoomDriverIfNeeded()
+    }
+
+    func stepZoomAnimation(at now: CFTimeInterval = CACurrentMediaTime()) {
+        guard let state = zoomAnimation else {
+            stopZoomTimers()
+            return
+        }
+        let elapsed = max(0, now - state.startTime)
+        let progress = min(1.0, elapsed / max(state.duration, 1e-4))
+        // Smooth cubic ease-out matching ReaderMotion's snappy deceleration.
+        let eased = 1.0 - pow(1.0 - progress, 3.0)
+        let nextScale = state.startScale + (state.targetScale - state.startScale) * CGFloat(eased)
+
+        scaleFactor = nextScale
+        recenterZoomAnchor(
+            page: state.anchorPage,
+            pagePoint: state.anchorPagePoint,
+            fallbackNormalizedCenter: state.fallbackNormalizedCenter
+        )
+
+        if progress >= 1.0 {
+            stopZoomTimers()
+            zoomAnimation = nil
+            scaleFactor = state.targetScale
+            recenterZoomAnchor(
+                page: state.anchorPage,
+                pagePoint: state.anchorPagePoint,
+                fallbackNormalizedCenter: state.fallbackNormalizedCenter
+            )
+        }
+    }
+
+    func cancelZoomAnimation() {
+        guard zoomAnimation != nil || zoomDisplayLink != nil || zoomFallbackTimer != nil else { return }
+        stopZoomTimers()
+        zoomAnimation = nil
+    }
+
+    private func recenterZoomAnchor(
+        page: PDFPage?,
+        pagePoint: CGPoint?,
+        fallbackNormalizedCenter: CGPoint?
+    ) {
+        if let page, let pagePoint,
+           let origin = centeredOrigin(forPagePoint: pagePoint, on: page) {
+            applyScrollOrigin(origin)
+            return
+        }
+        guard let documentView, let normalized = fallbackNormalizedCenter else { return }
+        let visibleSize = documentView.enclosingScrollView?.contentView.bounds.size
+            ?? documentView.visibleRect.size
+        let targetInDoc = CGPoint(
+            x: normalized.x * documentView.bounds.width,
+            y: normalized.y * documentView.bounds.height
+        )
+        let targetY: CGFloat
+        if documentView.isFlipped {
+            targetY = targetInDoc.y - (visibleSize.height + topContentInset) / 2
+        } else {
+            targetY = targetInDoc.y - (visibleSize.height - topContentInset) / 2
+        }
+        applyScrollOrigin(
+            constrainedScrollOrigin(CGPoint(x: targetInDoc.x - visibleSize.width / 2, y: targetY))
+        )
+    }
+
+    private func startZoomDriverIfNeeded() {
+        guard zoomDisplayLink == nil && zoomFallbackTimer == nil else { return }
+        if window != nil {
+            let proxy = DisplayLinkProxy { [weak self] now in
+                self?.stepZoomAnimation(at: now)
+            }
+            let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+            link.add(to: .main, forMode: .common)
+            zoomDisplayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stepZoomAnimation()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            zoomFallbackTimer = timer
+        }
+    }
+
+    private func stopZoomTimers() {
+        zoomDisplayLink?.invalidate()
+        zoomDisplayLink = nil
+        zoomFallbackTimer?.invalidate()
+        zoomFallbackTimer = nil
     }
 
     func cancelPendingHoverPresentation() {
