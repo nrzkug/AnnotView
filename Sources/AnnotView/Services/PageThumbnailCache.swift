@@ -1,28 +1,9 @@
 import AppKit
-import Darwin
 import PDFKit
 
-/// Background rasterizer using CoreGraphics (`CGPDFDocument` + `CGContext`) so
-/// sidebar thumbnail generation and annotation compositing run completely off the main thread.
+/// Bounded multi-core background rasterizer using CoreGraphics (`CGPDFDocument` + `CGContext`)
+/// so sidebar thumbnail generation and annotation compositing run concurrently off the main thread.
 actor PDFPageRasterizer {
-    private struct FileSignature: Equatable, Sendable {
-        let size: Int64
-        let inode: UInt64
-        let mtimeSec: Int
-        let mtimeNsec: Int
-
-        static func current(for url: URL) -> FileSignature? {
-            var st = Darwin.stat()
-            guard stat(url.path, &st) == 0 else { return nil }
-            return FileSignature(
-                size: Int64(st.st_size),
-                inode: UInt64(st.st_ino),
-                mtimeSec: st.st_mtimespec.tv_sec,
-                mtimeNsec: st.st_mtimespec.tv_nsec
-            )
-        }
-    }
-
     struct RenderDescriptor: Sendable {
         let pageIndex: Int
         let cropBox: CGRect
@@ -38,30 +19,140 @@ actor PDFPageRasterizer {
         let memoryCost: Int
     }
 
-    private var cachedDocument: (url: URL, signature: FileSignature?, document: CGPDFDocument)?
+    private struct DocumentBox: @unchecked Sendable {
+        let url: URL
+        let document: CGPDFDocument
+    }
+
+    private struct WorkerLease: @unchecked Sendable {
+        let generation: UInt64
+        let canonicalURL: URL
+        var documentBox: DocumentBox?
+    }
+
+    private let maxConcurrency: Int
+    private var activeWorkers = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var idleDocuments: [DocumentBox] = []
+    private var cachedURL: (raw: URL, canonical: URL)?
+    private var poolGeneration: UInt64 = 0
+
+    init(maxConcurrency: Int = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))) {
+        self.maxConcurrency = max(1, maxConcurrency)
+    }
 
     func reset() {
-        cachedDocument = nil
+        poolGeneration &+= 1
+        idleDocuments.removeAll()
+        cachedURL = nil
     }
 
     func render(
         descriptor: RenderDescriptor,
         annotations: [Annotation],
         documentURL: URL
-    ) -> RenderedBitmap? {
+    ) async -> RenderedBitmap? {
         guard !Task.isCancelled else { return nil }
-        guard let cgDoc = pdfDocument(for: documentURL),
-              let cgPage = cgDoc.page(at: descriptor.pageIndex + 1) else {
+
+        let lease = await acquireLease(for: documentURL)
+        guard !Task.isCancelled else {
+            releaseLease(lease)
             return nil
+        }
+
+        let (bitmap, updatedBox) = await Task.detached(priority: .userInitiated) {
+            Self.rasterize(
+                descriptor: descriptor,
+                annotations: annotations,
+                canonicalURL: lease.canonicalURL,
+                existingBox: lease.documentBox
+            )
+        }.value
+
+        var returnedLease = lease
+        returnedLease.documentBox = updatedBox
+        releaseLease(returnedLease)
+        return bitmap
+    }
+
+    private func canonicalURL(for url: URL) -> URL {
+        if let cachedURL, cachedURL.raw == url {
+            return cachedURL.canonical
+        }
+        let resolved = url.resolvingSymlinksInPath()
+        if let cachedURL, cachedURL.canonical != resolved {
+            poolGeneration &+= 1
+            idleDocuments.removeAll()
+        }
+        cachedURL = (raw: url, canonical: resolved)
+        return resolved
+    }
+
+    private func acquireLease(for url: URL) async -> WorkerLease {
+        while activeWorkers >= maxConcurrency {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+        activeWorkers += 1
+        let canonical = canonicalURL(for: url)
+        let box: DocumentBox?
+        if let index = idleDocuments.lastIndex(where: { $0.url == canonical }) {
+            box = idleDocuments.remove(at: index)
+        } else {
+            box = nil
+        }
+        return WorkerLease(generation: poolGeneration, canonicalURL: canonical, documentBox: box)
+    }
+
+    private func releaseLease(_ lease: WorkerLease) {
+        if lease.generation == poolGeneration,
+           let box = lease.documentBox,
+           idleDocuments.count < maxConcurrency {
+            idleDocuments.append(box)
+        }
+        activeWorkers = max(0, activeWorkers - 1)
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        }
+    }
+
+    nonisolated private static func rasterize(
+        descriptor: RenderDescriptor,
+        annotations: [Annotation],
+        canonicalURL: URL,
+        existingBox: DocumentBox?
+    ) -> (RenderedBitmap?, DocumentBox?) {
+        guard !Task.isCancelled else { return (nil, existingBox) }
+
+        let docBox: DocumentBox
+        if let existingBox, existingBox.url == canonicalURL {
+            docBox = existingBox
+        } else {
+            guard let doc = CGPDFDocument(canonicalURL as CFURL) else {
+                return (nil, nil)
+            }
+            if doc.isEncrypted && !doc.isUnlocked {
+                _ = doc.unlockWithPassword("")
+            }
+            guard doc.isUnlocked else {
+                return (nil, nil)
+            }
+            docBox = DocumentBox(url: canonicalURL, document: doc)
+        }
+
+        guard let cgPage = docBox.document.page(at: descriptor.pageIndex + 1) else {
+            return (nil, docBox)
         }
 
         let isRotated = descriptor.rotation == 90 || descriptor.rotation == 270
         let boxWidth = isRotated ? descriptor.cropBox.height : descriptor.cropBox.width
         let boxHeight = isRotated ? descriptor.cropBox.width : descriptor.cropBox.height
-        guard boxWidth > 0, boxHeight > 0 else { return nil }
+        guard boxWidth > 0, boxHeight > 0 else { return (nil, docBox) }
 
         let logicalSize = CGSize(width: boxWidth * descriptor.scale, height: boxHeight * descriptor.scale)
-        guard logicalSize.width > 0, logicalSize.height > 0 else { return nil }
+        guard logicalSize.width > 0, logicalSize.height > 0 else { return (nil, docBox) }
 
         let pixelWidth = max(1, Int(ceil(logicalSize.width * descriptor.backingScale)))
         let pixelHeight = max(1, Int(ceil(logicalSize.height * descriptor.backingScale)))
@@ -75,7 +166,7 @@ actor PDFPageRasterizer {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return nil
+            return (nil, docBox)
         }
 
         context.setFillColor(CGColor(gray: 1, alpha: 1))
@@ -98,35 +189,15 @@ actor PDFPageRasterizer {
         }
         context.restoreGState()
 
-        guard !Task.isCancelled, let cgImage = context.makeImage() else { return nil }
-        return RenderedBitmap(
-            cgImage: cgImage,
-            logicalSize: logicalSize,
-            memoryCost: pixelWidth * pixelHeight * 4
+        guard !Task.isCancelled, let cgImage = context.makeImage() else { return (nil, docBox) }
+        return (
+            RenderedBitmap(
+                cgImage: cgImage,
+                logicalSize: logicalSize,
+                memoryCost: pixelWidth * pixelHeight * 4
+            ),
+            docBox
         )
-    }
-
-    private func pdfDocument(for url: URL) -> CGPDFDocument? {
-        let canonical = url.resolvingSymlinksInPath()
-        let signature = FileSignature.current(for: canonical)
-        if let cached = cachedDocument,
-           cached.url == canonical,
-           cached.signature == signature {
-            return cached.document
-        }
-        guard let doc = CGPDFDocument(canonical as CFURL) else {
-            cachedDocument = nil
-            return nil
-        }
-        if doc.isEncrypted && !doc.isUnlocked {
-            _ = doc.unlockWithPassword("")
-        }
-        guard doc.isUnlocked else {
-            cachedDocument = nil
-            return nil
-        }
-        cachedDocument = (canonical, signature, doc)
-        return doc
     }
 }
 

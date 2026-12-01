@@ -5,6 +5,7 @@ struct PDFKitPageView: NSViewRepresentable {
     let document: PDFDocument
     let topContentInset: CGFloat
     let annotationsByPage: [Int: [Annotation]]
+    var annotationsRevision: Int? = nil
     let focusedAnnotation: Annotation?
     let annotationNavigationID: Int
     let annotationPresentationRequest: AnnotationPresentationRequest
@@ -26,6 +27,7 @@ struct PDFKitPageView: NSViewRepresentable {
     let onMoveAnnotationRequest: @MainActor (Annotation, CGRect) -> Void
     let onDeleteAnnotation: @MainActor (Annotation) async -> Bool
     @Binding var selectedPageIndex: Int
+    var pageNavigationID: Int = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(selectedPageIndex: $selectedPageIndex)
@@ -56,6 +58,9 @@ struct PDFKitPageView: NSViewRepresentable {
         view.topContentInset = topContentInset
         if documentChanged {
             view.resetAnnotationInteraction()
+            view.lastHighlightedSearchIndex = nil
+            view.lastColoredSearchResultCount = 0
+            view.lastAnnotationsRevision = nil
             view.document = document
             view.autoScales = false
             let fittedScale = view.scaleFactorForSizeToFit
@@ -63,7 +68,7 @@ struct PDFKitPageView: NSViewRepresentable {
                 view.scaleFactor = fittedScale
             }
         }
-        view.overlayAnnotations = annotationsByPage
+        view.updateOverlayAnnotations(annotationsByPage, revision: annotationsRevision)
         view.observeDocumentScrolling()
         if insetChanged || documentChanged {
             view.applyReaderContentInsets()
@@ -71,13 +76,32 @@ struct PDFKitPageView: NSViewRepresentable {
         let searchResultsChanged = view.lastSearchResultsRevision != searchResultsRevision
         let searchNavigationChanged = view.lastSearchNavigationID != searchNavigationID
         if searchResultsChanged || searchNavigationChanged {
-            view.lastSearchResultsRevision = searchResultsRevision
-            for (index, selection) in searchResults.enumerated() {
-                selection.color = index == currentSearchResultIndex
-                    ? NSColor.systemOrange.withAlphaComponent(0.65)
-                    : NSColor.systemYellow.withAlphaComponent(0.35)
+            let previousIndex = view.lastHighlightedSearchIndex
+            if searchResultsChanged {
+                view.lastSearchResultsRevision = searchResultsRevision
+                let startIndex = searchResults.count < view.lastColoredSearchResultCount
+                    ? 0
+                    : view.lastColoredSearchResultCount
+                if startIndex < searchResults.count {
+                    for index in startIndex..<searchResults.count {
+                        searchResults[index].color = PDFSearchController.inactiveMatchColor
+                    }
+                }
+                view.lastColoredSearchResultCount = searchResults.count
             }
-            view.highlightedSelections = searchResults.isEmpty ? nil : searchResults
+            if let previousIndex,
+               previousIndex != currentSearchResultIndex,
+               searchResults.indices.contains(previousIndex) {
+                searchResults[previousIndex].color = PDFSearchController.inactiveMatchColor
+            }
+            if let currentSearchResultIndex,
+               searchResults.indices.contains(currentSearchResultIndex) {
+                searchResults[currentSearchResultIndex].color = PDFSearchController.activeMatchColor
+            }
+            view.lastHighlightedSearchIndex = currentSearchResultIndex
+            if searchResultsChanged || previousIndex != currentSearchResultIndex {
+                view.highlightedSelections = searchResults.isEmpty ? nil : searchResults
+            }
         }
         view.selectedAnnotationID = selectedAnnotationID
         view.onSelectAnnotationRequest = onSelectAnnotationRequest
@@ -129,12 +153,26 @@ struct PDFKitPageView: NSViewRepresentable {
             }
         }
 
+        let explicitPageNavigation = view.lastPageNavigationID != pageNavigationID
+        if explicitPageNavigation {
+            view.lastPageNavigationID = pageNavigationID
+        }
+
         if !handledAnnotationNavigation,
            !handledSearchNavigation,
-           let currentPage = view.currentPage,
-           document.validPageIndex(for: currentPage) != selectedPageIndex,
            let targetPage = document.page(at: selectedPageIndex) {
-            view.go(to: targetPage)
+            let currentPageIndex = view.currentPage.flatMap(document.validPageIndex(for:))
+            let needsJump = explicitPageNavigation
+                || currentPageIndex != selectedPageIndex
+                || context.coordinator.lastObservedPageIndex != selectedPageIndex
+            if needsJump {
+                context.coordinator.lastObservedPageIndex = selectedPageIndex
+                let topDestination = PDFDestination(
+                    page: targetPage,
+                    at: CGPoint(x: 0, y: targetPage.bounds(for: view.displayBox).maxY)
+                )
+                view.go(to: topDestination)
+            }
         }
     }
 
@@ -159,6 +197,7 @@ struct PDFKitPageView: NSViewRepresentable {
     final class Coordinator: NSObject, PDFViewDelegate {
         private var selectedPageIndex: Binding<Int>
         private var observer: NSObjectProtocol?
+        var lastObservedPageIndex: Int?
 
         init(selectedPageIndex: Binding<Int>) {
             self.selectedPageIndex = selectedPageIndex
@@ -173,6 +212,7 @@ struct PDFKitPageView: NSViewRepresentable {
                 Task { @MainActor [weak self, weak view] in
                     guard let self, let view, let page = view.currentPage,
                           let pageIndex = view.document?.validPageIndex(for: page) else { return }
+                    self.lastObservedPageIndex = pageIndex
                     self.selectedPageIndex.wrappedValue = pageIndex
                 }
             }

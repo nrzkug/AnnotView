@@ -8,25 +8,44 @@ final class AnnotationPageOverlayView: NSView {
     weak var pdfView: AnnotationPDFView?
     weak var page: PDFPage?
     let pageIndex: Int
+    private var annotationIDs: Set<UUID>
+    private(set) var displayInvalidationCount = 0
     var hoveredAnnotationID: UUID? {
         didSet {
-            if oldValue != hoveredAnnotationID { needsDisplay = true }
+            guard oldValue != hoveredAnnotationID else { return }
+            if affectsPage(oldValue) || affectsPage(hoveredAnnotationID) {
+                markNeedsDisplay()
+            }
         }
     }
     var transientAnnotationID: UUID? {
         didSet {
-            if oldValue != transientAnnotationID { needsDisplay = true }
+            guard oldValue != transientAnnotationID else { return }
+            if affectsPage(oldValue) || affectsPage(transientAnnotationID) {
+                markNeedsDisplay()
+            }
         }
     }
     var selectedAnnotationID: UUID? {
         didSet {
-            if oldValue != selectedAnnotationID { needsDisplay = true }
+            guard oldValue != selectedAnnotationID else { return }
+            if affectsPage(oldValue) || affectsPage(selectedAnnotationID) {
+                markNeedsDisplay()
+            }
         }
     }
     var annotations: [Annotation] {
         didSet {
-            if oldValue != annotations { needsDisplay = true }
+            if oldValue != annotations {
+                annotationIDs = Set(annotations.map(\.id))
+                markNeedsDisplay()
+            }
         }
+    }
+
+    private func markNeedsDisplay() {
+        displayInvalidationCount &+= 1
+        needsDisplay = true
     }
 
     init(
@@ -42,6 +61,7 @@ final class AnnotationPageOverlayView: NSView {
         self.page = page
         self.pageIndex = pageIndex
         self.annotations = annotations
+        self.annotationIDs = Set(annotations.map(\.id))
         self.hoveredAnnotationID = hoveredAnnotationID
         self.transientAnnotationID = transientAnnotationID
         self.selectedAnnotationID = selectedAnnotationID
@@ -53,18 +73,36 @@ final class AnnotationPageOverlayView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
+    func containsAnnotation(_ id: UUID?) -> Bool {
+        affectsPage(id)
+    }
+
+    private func affectsPage(_ id: UUID?) -> Bool {
+        guard let id else { return false }
+        return annotationIDs.contains(id)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard let context = NSGraphicsContext.current?.cgContext,
+        guard !annotations.isEmpty,
+              let context = NSGraphicsContext.current?.cgContext,
               let transform = pageToOverlayTransform() else { return }
+        let determinant = transform.a * transform.d - transform.b * transform.c
+        let pageDirtyRect: CGRect? = abs(determinant) > 1e-9
+            ? dirtyRect.applying(transform.inverted()).insetBy(dx: -4, dy: -4)
+            : nil
         context.saveGState()
         context.concatenate(transform)
-        AnnotationOverlayRenderer.draw(annotations, context: context)
-        if let selected = annotations.last(where: { $0.id == selectedAnnotationID }) {
+        AnnotationOverlayRenderer.draw(annotations, context: context, dirtyRect: pageDirtyRect)
+        if let selectedID = selectedAnnotationID,
+           annotationIDs.contains(selectedID),
+           let selected = annotations.last(where: { $0.id == selectedID }) {
             AnnotationOverlayRenderer.drawSelection(for: selected, context: context)
         }
         let emphasizedID = hoveredAnnotationID ?? transientAnnotationID
-        if let emphasized = annotations.last(where: { $0.id == emphasizedID }) {
+        if let emphasizedID,
+           annotationIDs.contains(emphasizedID),
+           let emphasized = annotations.last(where: { $0.id == emphasizedID }) {
             AnnotationOverlayRenderer.drawHover(for: emphasized, context: context)
         }
         context.restoreGState()

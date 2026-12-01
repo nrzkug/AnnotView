@@ -41,20 +41,30 @@ struct PDFKitDocumentBuilder: PDFDocumentBuilding {
         )
     }
 
+    /// Number of initial pages prepared eagerly before returning the document.
+    /// Remaining pages are prepared on demand when PDFKit requests their overlay view.
+    nonisolated static let eagerPreparePageLimit = 12
+
     nonisolated private static func prepareDocument(_ document: PDFDocument) {
-        // PDFKit renders page content only. Annotations are drawn by AnnotView's custom overlay.
-        // Strip non-link annotations in memory so PDFKit will not render them natively,
-        // while preserving native Link annotations for document navigation.
-        for pageIndex in 0..<document.pageCount {
+        let limit = min(document.pageCount, eagerPreparePageLimit)
+        for pageIndex in 0..<limit {
             guard let page = document.page(at: pageIndex) else { continue }
-            if pageMayHaveAnnotations(page) {
-                let nonLinks = page.annotations.filter { $0.type != "Link" }
-                for annotation in nonLinks {
-                    page.removeAnnotation(annotation)
-                }
-            }
-            page.displaysAnnotations = false
+            preparePage(page)
         }
+    }
+
+    /// Strips non-link annotations in memory and disables PDFKit's native annotation
+    /// drawing for `page` (preserving native Link annotations). Safe to call repeatedly;
+    /// returns immediately once `page.displaysAnnotations` is already `false`.
+    nonisolated static func preparePage(_ page: PDFPage) {
+        guard page.displaysAnnotations else { return }
+        if pageMayHaveAnnotations(page) {
+            let nonLinks = page.annotations.filter { $0.type != "Link" }
+            for annotation in nonLinks {
+                page.removeAnnotation(annotation)
+            }
+        }
+        page.displaysAnnotations = false
     }
 
     nonisolated private static func pageMayHaveAnnotations(_ page: PDFPage) -> Bool {

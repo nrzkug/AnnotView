@@ -27,9 +27,14 @@ enum AnnotationOverlayRenderer {
 
     static func draw(
         _ annotations: [Annotation],
-        context: CGContext
+        context: CGContext,
+        dirtyRect: CGRect? = nil
     ) {
+        guard !annotations.isEmpty else { return }
         for annotation in annotations {
+            if let dirtyRect, !visualBounds(for: annotation).intersects(dirtyRect) {
+                continue
+            }
             context.saveGState()
             let color = CGColor(
                 red: annotation.color.red,
@@ -44,20 +49,15 @@ enum AnnotationOverlayRenderer {
                 // glyphs stay legible and the colour matches the appearance stream.
                 context.setBlendMode(.multiply)
                 context.setFillColor(color)
-                for quad in quadrilaterals(from: annotation) {
-                    context.addPath(path(for: quad))
+                if addHighlightQuads(for: annotation, to: context) {
                     context.fillPath(using: .evenOdd)
                 }
             case .underline, .strikeout:
                 context.setStrokeColor(color)
                 context.setLineWidth(1)
                 context.setLineCap(.butt)
-                for quad in quadrilaterals(from: annotation) {
-                    drawTextMarkupLine(
-                        for: quad,
-                        kind: annotation.kind,
-                        context: context
-                    )
+                if addTextMarkupLines(for: annotation, to: context) {
+                    context.strokePath()
                 }
             case .note:
                 drawNote(annotation, color: color, context: context)
@@ -68,6 +68,72 @@ enum AnnotationOverlayRenderer {
             }
             context.restoreGState()
         }
+    }
+
+    static func visualBounds(for annotation: Annotation) -> CGRect {
+        switch annotation.kind {
+        case .note:
+            return noteIconRect(for: annotation).insetBy(dx: -3, dy: -3)
+        case .caret:
+            return caretMarkerRect(for: annotation).union(annotation.bounds).insetBy(dx: -3, dy: -3)
+        case .ink:
+            return inkBounds(for: annotation).insetBy(dx: -2, dy: -2)
+        case .highlight, .underline, .strikeout:
+            return anchorBounds(for: annotation).insetBy(dx: -2, dy: -2)
+        }
+    }
+
+    private static func addHighlightQuads(
+        for annotation: Annotation,
+        to context: CGContext
+    ) -> Bool {
+        let points = annotation.quadPoints
+        if points.count >= 4 {
+            var added = false
+            for idx in stride(from: 0, through: points.count - 4, by: 4) {
+                context.move(to: points[idx])
+                context.addLine(to: points[idx + 1])
+                context.addLine(to: points[idx + 3])
+                context.addLine(to: points[idx + 2])
+                context.closePath()
+                added = true
+            }
+            return added
+        }
+        let rect = annotation.bounds
+        guard rect.width > 0.5, rect.height > 0.5,
+              rect.width < 10_000, rect.height < 10_000,
+              rect.minX.isFinite, rect.minY.isFinite else {
+            return false
+        }
+        context.addRect(rect)
+        return true
+    }
+
+    private static func addTextMarkupLines(
+        for annotation: Annotation,
+        to context: CGContext
+    ) -> Bool {
+        let points = annotation.quadPoints
+        guard points.count >= 4 else { return false }
+        var added = false
+        if annotation.kind == .underline {
+            for idx in stride(from: 0, through: points.count - 4, by: 4) {
+                context.move(to: points[idx + 2])
+                context.addLine(to: points[idx + 3])
+                added = true
+            }
+        } else if annotation.kind == .strikeout {
+            let fraction: CGFloat = 3.0 / 7.0
+            for idx in stride(from: 0, through: points.count - 4, by: 4) {
+                let start = interpolate(from: points[idx + 2], to: points[idx], fraction: fraction)
+                let end = interpolate(from: points[idx + 3], to: points[idx + 1], fraction: fraction)
+                context.move(to: start)
+                context.addLine(to: end)
+                added = true
+            }
+        }
+        return added
     }
 
     static func drawHover(for annotation: Annotation, context: CGContext) {
@@ -99,9 +165,7 @@ enum AnnotationOverlayRenderer {
                 context.drawPath(using: .fillStroke)
             }
         } else {
-            for quad in quadrilaterals(from: annotation) {
-                let quadPath = path(for: quad)
-                context.addPath(quadPath)
+            if addHighlightQuads(for: annotation, to: context) {
                 context.drawPath(using: .fillStroke)
             }
         }
@@ -140,9 +204,7 @@ enum AnnotationOverlayRenderer {
                 context.drawPath(using: .fillStroke)
             }
         } else {
-            for quad in quadrilaterals(from: annotation) {
-                let quadPath = path(for: quad)
-                context.addPath(quadPath)
+            if addHighlightQuads(for: annotation, to: context) {
                 context.drawPath(using: .fillStroke)
             }
         }
@@ -217,8 +279,25 @@ enum AnnotationOverlayRenderer {
     static func anchorBounds(for annotation: Annotation) -> CGRect {
         if annotation.kind == .note { return noteIconRect(for: annotation) }
         if annotation.kind == .ink { return inkBounds(for: annotation) }
-        let quadBounds = quadrilaterals(from: annotation).map { path(for: $0).boundingBox }
-        return quadBounds.dropFirst().reduce(quadBounds.first ?? annotation.bounds) { $0.union($1) }
+        let points = annotation.quadPoints
+        if points.count >= 4 {
+            let quadCount = (points.count / 4) * 4
+            var minX = CGFloat.greatestFiniteMagnitude
+            var minY = CGFloat.greatestFiniteMagnitude
+            var maxX = -CGFloat.greatestFiniteMagnitude
+            var maxY = -CGFloat.greatestFiniteMagnitude
+            for idx in 0..<quadCount {
+                let p = points[idx]
+                if p.x < minX { minX = p.x }
+                if p.y < minY { minY = p.y }
+                if p.x > maxX { maxX = p.x }
+                if p.y > maxY { maxY = p.y }
+            }
+            if minX.isFinite, minY.isFinite, maxX.isFinite, maxY.isFinite {
+                return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+            }
+        }
+        return annotation.bounds
     }
 
     static func contains(_ point: CGPoint, in annotation: Annotation) -> Bool {

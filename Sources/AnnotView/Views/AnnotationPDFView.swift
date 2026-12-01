@@ -68,13 +68,19 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     var lastAnnotationNavigationID = 0
     var lastSearchNavigationID = 0
     var lastSearchResultsRevision = 0
+    var lastHighlightedSearchIndex: Int?
+    var lastColoredSearchResultCount = 0
+    var lastAnnotationsRevision: Int?
     var lastZoomRequestID = 0
+    var lastPageNavigationID = 0
     private var suppressesMarkupOnMouseUp = false
     private var contextMenuAnnotation: Annotation?
     private var contextMenuPagePoint: PDFPagePoint?
+    private let contextMenuStatusTarget = AnnotationStatusMenuTarget()
     private var mouseTrackingArea: NSTrackingArea?
     private weak var observedClipView: NSClipView?
     private var scrollObserver: NSObjectProtocol?
+    private var lastTextProbe: (pageID: ObjectIdentifier, pagePoint: CGPoint, isOverText: Bool, timestamp: CFTimeInterval)?
     private var dragState: (annotation: Annotation, page: PDFPage, startViewPoint: CGPoint, startBounds: CGRect, didMove: Bool)?
     private var pendingMarkupClick: (annotation: Annotation, page: PDFPage, startViewPoint: CGPoint)?
     private var didReceiveMouseUpForMarkupClick = false
@@ -115,7 +121,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     var selectedAnnotationID: UUID? {
         didSet {
             guard oldValue != selectedAnnotationID else { return }
-            for overlay in pageOverlayViews.allObjects {
+            for overlay in pageOverlayViews.allObjects where overlay.containsAnnotation(oldValue) || overlay.containsAnnotation(selectedAnnotationID) {
                 overlay.selectedAnnotationID = selectedAnnotationID
             }
         }
@@ -124,17 +130,48 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     private lazy var interactionController = AnnotationInteractionController(
         onHoveredAnnotationChanged: { [weak self] annotationID in
             guard let self else { return }
-            for overlay in self.pageOverlayViews.allObjects {
+            for overlay in self.pageOverlayViews.allObjects where overlay.containsAnnotation(overlay.hoveredAnnotationID) || overlay.containsAnnotation(annotationID) {
                 overlay.hoveredAnnotationID = annotationID
             }
         },
         onTransientAnnotationChanged: { [weak self] annotationID in
             guard let self else { return }
-            for overlay in self.pageOverlayViews.allObjects {
+            for overlay in self.pageOverlayViews.allObjects where overlay.containsAnnotation(overlay.transientAnnotationID) || overlay.containsAnnotation(annotationID) {
                 overlay.transientAnnotationID = annotationID
             }
         }
     )
+
+    func updateOverlayAnnotations(_ next: [Int: [Annotation]], revision: Int?) {
+        if let revision, revision == lastAnnotationsRevision {
+            return
+        }
+        if revision == nil, Self.hasIdenticalAnnotationStorage(overlayAnnotations, next) {
+            return
+        }
+        lastAnnotationsRevision = revision
+        overlayAnnotations = next
+    }
+
+    private static func hasIdenticalAnnotationStorage(
+        _ lhs: [Int: [Annotation]],
+        _ rhs: [Int: [Annotation]]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (pageIndex, lhsItems) in lhs {
+            guard let rhsItems = rhs[pageIndex], lhsItems.count == rhsItems.count else {
+                return false
+            }
+            if lhsItems.isEmpty { continue }
+            let sameBuffer = lhsItems.withUnsafeBufferPointer { lBuf in
+                rhsItems.withUnsafeBufferPointer { rBuf in
+                    lBuf.baseAddress == rBuf.baseAddress
+                }
+            }
+            if !sameBuffer { return false }
+        }
+        return true
+    }
 
     var overlayAnnotations: [Int: [Annotation]] = [:] {
         didSet {
@@ -152,6 +189,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     func resetAnnotationInteraction() {
         dragState = nil
         pendingMarkupClick = nil
+        lastTextProbe = nil
         interactionController.reset()
         popoverCoordinator.reset()
     }
@@ -173,16 +211,19 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             object: clipView,
             queue: .main
         ) { [weak self] _ in
-            // PDFKit updates the clip view before this notification.  Re-showing
+            // PDFKit updates the clip view before this notification. Re-showing
             // an already-visible popover updates its anchor without recreating
-            // the preview or losing its pinned/editor state.
-            Task { @MainActor [weak self] in
-                self?.popoverCoordinator.reposition()
+            // the preview or losing its pinned/editor state. Avoid Task churn
+            // on every scroll frame when no popover is visible.
+            MainActor.assumeIsolated {
+                guard let self, self.popoverCoordinator.presentedAnnotationID != nil else { return }
+                self.popoverCoordinator.reposition()
             }
         }
     }
 
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
+        PDFKitDocumentBuilder.preparePage(page)
         guard let document, let pageIndex = document.validPageIndex(for: page) else { return nil }
         let overlay = AnnotationPageOverlayView(
             pdfView: self,
@@ -235,15 +276,34 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         hasPrecomputedTarget: Bool
     ) -> NSCursor {
         if isWindowDragPoint(viewPoint) { return .arrow }
-        // Text remains a text target even when it carries a highlight, link,
-        // or other annotation. Do not let annotation hit testing win here.
-        if let page, let pagePoint, isOverText(on: page, at: pagePoint) { return .iBeam }
         let target = hasPrecomputedTarget
             ? precomputedTarget
             : page.flatMap { p in pagePoint.flatMap { annotationTarget(on: p, at: $0) } }
+        // Sticky Note tool creates a note on click anywhere there is no existing
+        // annotation, including over text. Match the click behavior with a crosshair.
+        if annotationTool == .note, target == nil { return .crosshair }
+        // Text remains a text target even when it carries a highlight, link,
+        // or other annotation. Do not let annotation hit testing win here.
+        if let page, let pagePoint, isOverText(on: page, at: pagePoint) { return .iBeam }
         if target != nil { return .pointingHand }
-        if annotationTool == .note { return .crosshair }
         return .arrow
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
+        let isDeleteKey = event.keyCode == 51 || event.keyCode == 117
+        if isDeleteKey,
+           event.modifierFlags.intersection(disallowedModifiers).isEmpty,
+           let selectedID = selectedAnnotationID,
+           let annotation = liveAnnotationIfPresent(id: selectedID) {
+            Task { @MainActor [weak self] in
+                if await self?.onDeleteAnnotation?(annotation) == true {
+                    self?.popoverCoordinator.dismiss(for: annotation.id)
+                }
+            }
+            return
+        }
+        super.keyDown(with: event)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -427,7 +487,10 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             y: pagePoint.y - startPagePoint.y
         )
         var updated = drag.annotation
-        updated.bounds = drag.startBounds.offsetBy(dx: offset.x, dy: offset.y)
+        updated.bounds = Self.clampedBounds(
+            drag.startBounds.offsetBy(dx: offset.x, dy: offset.y),
+            within: drag.page.bounds(for: displayBox)
+        )
         var pageAnnotations = overlayAnnotations[updated.pageIndex] ?? []
         if let index = pageAnnotations.firstIndex(where: { $0.id == updated.id }) {
             pageAnnotations[index] = updated
@@ -436,13 +499,45 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         dragState = (annotation: updated, page: drag.page, startViewPoint: drag.startViewPoint, startBounds: drag.startBounds, didMove: drag.didMove)
     }
 
+    static func clampedBounds(_ rect: CGRect, within pageBounds: CGRect) -> CGRect {
+        let minX = pageBounds.minX
+        let maxX = max(minX, pageBounds.maxX - rect.width)
+        let minY = pageBounds.minY
+        let maxY = max(minY, pageBounds.maxY - rect.height)
+        return CGRect(
+            x: min(max(rect.origin.x, minX), maxX),
+            y: min(max(rect.origin.y, minY), maxY),
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
         let viewPoint = convert(event.locationInWindow, from: nil)
         contextMenuAnnotation = annotationTarget(at: viewPoint)?.annotation
-        if contextMenuAnnotation != nil {
+        if let annotation = contextMenuAnnotation {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
+            if annotation.hasCommentText {
+                addMenuItem("Copy Comment", action: #selector(copyAnnotationCommentFromMenu(_:)), to: menu)
+            }
             addMenuItem("Edit Annotation…", action: #selector(editAnnotationFromMenu(_:)), to: menu)
+
+            contextMenuStatusTarget.onSelect = { [weak self] status in
+                guard let self, let status, let target = self.contextMenuAnnotation else { return }
+                Task { @MainActor [weak self] in
+                    _ = await self?.onUpdateStatus?(target, status)
+                }
+            }
+            let statusItem = NSMenuItem(title: "Set Status", action: nil, keyEquivalent: "")
+            statusItem.submenu = AnnotationStatusMenu.make(
+                selection: annotation.status,
+                includeAll: false,
+                target: contextMenuStatusTarget
+            )
+            menu.addItem(statusItem)
+
+            menu.addItem(.separator())
             addMenuItem("Delete Annotation", action: #selector(deleteAnnotationFromMenu(_:)), to: menu)
             return menu
         }
@@ -546,6 +641,13 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
 
     @objc private func addStrikeoutFromMenu(_ sender: Any?) {
         strikeoutSelection(sender)
+    }
+
+    @objc private func copyAnnotationCommentFromMenu(_ sender: Any?) {
+        guard let text = contextMenuAnnotation?.contents?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     @objc private func editAnnotationFromMenu(_ sender: Any?) {
@@ -789,23 +891,45 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     }
 
     private func isOverText(on page: PDFPage, at pagePoint: CGPoint) -> Bool {
+        let pageID = ObjectIdentifier(page)
+        let now = CACurrentMediaTime()
+        if let cached = lastTextProbe,
+           cached.pageID == pageID {
+            let dx = pagePoint.x - cached.pagePoint.x
+            let dy = pagePoint.y - cached.pagePoint.y
+            let distSq = dx * dx + dy * dy
+            if distSq <= 1.0 || (distSq <= 4.0 && now - cached.timestamp < 0.016) {
+                return cached.isOverText
+            }
+        }
+
+        let result: Bool
         let characterIndex = page.characterIndex(at: pagePoint)
         if characterIndex != NSNotFound && page.characterBounds(at: characterIndex).insetBy(dx: -0.5, dy: -0.5).contains(pagePoint) {
-            return true
+            result = true
+        } else if let lineSelection = page.selectionForLine(at: pagePoint) {
+            if lineSelection.bounds(for: page).insetBy(dx: -1, dy: -1).contains(pagePoint) {
+                result = true
+            } else if let wordSelection = page.selectionForWord(at: pagePoint),
+                      wordSelection.bounds(for: page).insetBy(dx: -1, dy: -1).contains(pagePoint) {
+                result = true
+            } else {
+                result = false
+            }
+        } else {
+            result = false
         }
-        if let wordSelection = page.selectionForWord(at: pagePoint),
-           wordSelection.bounds(for: page).insetBy(dx: -1, dy: -1).contains(pagePoint) {
-            return true
-        }
-        if let lineSelection = page.selectionForLine(at: pagePoint),
-           lineSelection.bounds(for: page).insetBy(dx: -1, dy: -1).contains(pagePoint) {
-            return true
-        }
-        return false
+
+        lastTextProbe = (pageID: pageID, pagePoint: pagePoint, isOverText: result, timestamp: now)
+        return result
     }
 
     func liveAnnotation(id: UUID, fallback: Annotation) -> Annotation {
-        overlayAnnotations.values.joined().first(where: { $0.id == id }) ?? fallback
+        liveAnnotationIfPresent(id: id) ?? fallback
+    }
+
+    private func liveAnnotationIfPresent(id: UUID) -> Annotation? {
+        overlayAnnotations.values.joined().first(where: { $0.id == id })
     }
 
     private func annotationTarget(at viewPoint: CGPoint) -> (annotation: Annotation, page: PDFPage)? {
