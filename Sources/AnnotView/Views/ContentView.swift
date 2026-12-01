@@ -71,7 +71,7 @@ struct ContentView: View {
         } tools: {
             AnnotationToolControlView(
                 chromeState: chromeState,
-                isEnabled: documentManager.document != nil
+                documentManager: documentManager
             )
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -652,11 +652,16 @@ private struct PaneWindowAccessor: NSViewRepresentable {
     }
 }
 
-private struct AnnotationToolControlView: View {
+struct AnnotationToolControlView: View {
     @Bindable var chromeState: ReaderChromeState
-    let isEnabled: Bool
+    let documentManager: PDFDocumentManager
+
+    var isEnabled: Bool {
+        documentManager.document != nil
+    }
 
     var body: some View {
+        let enabled = isEnabled
         Group {
             if #available(macOS 27.0, *) {
                 annotationToolPicker
@@ -672,8 +677,8 @@ private struct AnnotationToolControlView: View {
                     .fixedSize()
             }
         }
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.45)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
     }
 
     private var annotationToolPicker: some View {

@@ -1,4 +1,6 @@
 import AppKit
+import PDFKit
+import SwiftUI
 import Testing
 @testable import AnnotView
 
@@ -80,5 +82,74 @@ struct AppUndoAndCommandsTests {
         chrome.presentSearch()
         #expect(chrome.searchIsPresented)
         #expect(chrome.searchFocusRequestID == initialID + 2)
+    }
+
+    @Test
+    func annotationToolControlViewReactivelyEnablesWhenDocumentOpens() async throws {
+        let suiteName = "AppUndoAndCommandsTests.tools.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let chrome = ReaderChromeState(defaults: defaults)
+        let manager = PDFDocumentManager()
+        let controlView = AnnotationToolControlView(chromeState: chrome, documentManager: manager)
+
+        let host = NSHostingView(rootView: controlView)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 60),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!controlView.isEnabled)
+        if let control = firstControl(in: host) {
+            #expect(!control.isEnabled)
+        }
+
+        // Write a tiny valid PDF to /tmp and open it via documentManager
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tool-control-test-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var mediaBox = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let data = NSMutableData()
+        let consumer = CGDataConsumer(data: data as CFMutableData)!
+        let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)!
+        context.beginPDFPage(nil)
+        context.endPDFPage()
+        context.closePDF()
+        try (data as Data).write(to: url)
+
+        await manager.open(url: url)
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(controlView.isEnabled)
+        if let control = firstControl(in: host) {
+            #expect(control.isEnabled)
+        }
+
+        manager.close()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(!controlView.isEnabled)
+        if let control = firstControl(in: host) {
+            #expect(!control.isEnabled)
+        }
+    }
+
+    private func firstControl(in view: NSView) -> NSControl? {
+        if let control = view as? NSControl {
+            return control
+        }
+        for subview in view.subviews {
+            if let match = firstControl(in: subview) {
+                return match
+            }
+        }
+        return nil
     }
 }
