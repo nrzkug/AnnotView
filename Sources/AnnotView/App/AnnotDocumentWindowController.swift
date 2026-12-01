@@ -20,14 +20,16 @@ private struct AnnotViewDocumentRootView: View {
 @MainActor
 final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate {
     private var documentURLTask: Task<Void, Never>?
+    private var appearanceTask: Task<Void, Never>?
     private weak var pdfDoc: AnnotPDFDocument?
 
     init(document: AnnotPDFDocument) {
         self.pdfDoc = document
+        let appearanceSettings = AnnotViewApplicationModel.shared.appearanceSettings
         let rootView = AnnotViewDocumentRootView(
             documentManager: document.documentManager,
             chromeState: document.chromeState,
-            appearanceSettings: AnnotViewApplicationModel.shared.appearanceSettings
+            appearanceSettings: appearanceSettings
         )
         let hostingController = NSHostingController(rootView: rootView)
         // The reader owns the top inset. A hosting safe area would otherwise
@@ -41,9 +43,10 @@ final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate 
         )
         window.title = document.fileURL?.lastPathComponent ?? "AnnotView"
         window.representedURL = document.fileURL
-        window.titleVisibility = .hidden
+        window.titleVisibility = .visible
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
+        window.appearance = appearanceSettings.appearance.nsAppearance
         window.minSize = NSSize(width: 720, height: 500)
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
@@ -62,6 +65,11 @@ final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate 
                 }
                 window?.title = url.lastPathComponent
                 window?.representedURL = url
+            }
+        }
+        appearanceTask = Task { @MainActor [weak window] in
+            for await appearance in Observations({ appearanceSettings.appearance }) {
+                window?.appearance = appearance.nsAppearance
             }
         }
     }
@@ -83,6 +91,8 @@ final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate 
     func windowWillClose(_ notification: Notification) {
         documentURLTask?.cancel()
         documentURLTask = nil
+        appearanceTask?.cancel()
+        appearanceTask = nil
         guard let pdfDoc else { return }
         if AnnotViewApplicationModel.shared.activeDocument === pdfDoc {
             let remaining = NSDocumentController.shared.documents

@@ -36,9 +36,10 @@ mkdir -p "$STAGING/Contents/MacOS" "$STAGING/Contents/Resources" "$STAGING/Conte
 cp "$BIN_DIR/$APP_NAME" "$STAGING/Contents/MacOS/$APP_NAME"
 cp -R "$BIN_DIR/AnnotView_AnnotView.bundle" "$STAGING/Contents/Resources/"
 cp "AppBundle/Info.plist" "$STAGING/Contents/Info.plist"
-if [[ -d "AppBundle/$APP_NAME.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+ICON_COMPILED=0
+if [[ -d "$ROOT/AppBundle/$APP_NAME.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
   echo "==> Compiling AppBundle/$APP_NAME.icon"
-  xcrun actool "AppBundle/$APP_NAME.icon" \
+  if xcrun actool "$ROOT/AppBundle/$APP_NAME.icon" \
     --compile "$STAGING/Contents/Resources" \
     --output-format human-readable-text \
     --notices --warnings --errors \
@@ -49,12 +50,19 @@ if [[ -d "AppBundle/$APP_NAME.icon" ]] && xcrun --find actool >/dev/null 2>&1; t
     --development-region en \
     --target-device mac \
     --minimum-deployment-target 26.0 \
-    --platform macosx
+    --platform macosx; then
+    ICON_COMPILED=1
+  else
+    echo "warning: actool failed for AppBundle/$APP_NAME.icon; falling back to static icon" >&2
+  fi
   rm -f "$STAGING/Contents/Resources/.icon-partial.plist"
-elif [[ -f "AppBundle/$APP_NAME.icns" ]]; then
-  cp "AppBundle/$APP_NAME.icns" "$STAGING/Contents/Resources/$APP_NAME.icns"
-else
-  cp "AppBundle/AppIcon.png" "$STAGING/Contents/Resources/$APP_NAME.png"
+fi
+if [[ "$ICON_COMPILED" -eq 0 ]]; then
+  if [[ -f "$ROOT/AppBundle/$APP_NAME.icns" ]]; then
+    cp "$ROOT/AppBundle/$APP_NAME.icns" "$STAGING/Contents/Resources/$APP_NAME.icns"
+  else
+    cp "$ROOT/AppBundle/AppIcon.png" "$STAGING/Contents/Resources/$APP_NAME.png"
+  fi
 fi
 
 # SwiftPM keeps Sparkle alongside the executable. Copy its complete framework

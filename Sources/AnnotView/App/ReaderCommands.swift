@@ -7,6 +7,7 @@ struct ReaderCommands: Commands {
     var searchController: PDFSearchController
     var updater: AppUpdater
     var appearanceSettings: AppearanceSettings
+    var firstResponderUndo: FirstResponderUndoState
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -56,6 +57,21 @@ struct ReaderCommands: Commands {
                 }
             }
             .keyboardShortcut("i", modifiers: [.option, .command])
+
+            Divider()
+
+            Button("Zoom In") { documentManager.requestZoom(.inwards) }
+                .keyboardShortcut("+", modifiers: .command)
+                .disabled(documentManager.document == nil)
+            Button("Zoom Out") { documentManager.requestZoom(.outwards) }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(documentManager.document == nil)
+            Button("Actual Size") { documentManager.requestZoom(.actualSize) }
+                .keyboardShortcut("0", modifiers: .command)
+                .disabled(documentManager.document == nil)
+            Button("Zoom to Fit") { documentManager.requestZoom(.fitPage) }
+                .keyboardShortcut("9", modifiers: .command)
+                .disabled(documentManager.document == nil)
         }
 
         CommandGroup(after: .appInfo) {
@@ -80,16 +96,6 @@ struct ReaderCommands: Commands {
             Button("Previous Pending Annotation") { documentManager.goToPreviousPendingAnnotation() }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(!documentManager.hasPendingAnnotations)
-            Divider()
-            Button("Zoom In") { documentManager.requestZoom(.inwards) }
-                .keyboardShortcut("+", modifiers: .command)
-                .disabled(documentManager.document == nil)
-            Button("Zoom Out") { documentManager.requestZoom(.outwards) }
-                .keyboardShortcut("-", modifiers: .command)
-                .disabled(documentManager.document == nil)
-            Button("Actual Size") { documentManager.requestZoom(.actualSize) }
-                .keyboardShortcut("0", modifiers: .command)
-                .disabled(documentManager.document == nil)
         }
 
         CommandMenu("Annotate") {
@@ -104,22 +110,39 @@ struct ReaderCommands: Commands {
             Divider()
 
             Button("Highlight Selected Text") {
-                NSApp.sendAction(#selector(AnnotationPDFView.applyHighlightToSelection(_:)), to: nil, from: nil)
+                Self.sendToActivePDFView(#selector(AnnotationPDFView.applyHighlightToSelection(_:)))
             }
             .keyboardShortcut("h", modifiers: [.control, .command])
             .disabled(!canApplyMarkup)
 
             Button("Underline Selected Text") {
-                NSApp.sendAction(#selector(AnnotationPDFView.applyUnderlineToSelection(_:)), to: nil, from: nil)
+                Self.sendToActivePDFView(#selector(AnnotationPDFView.applyUnderlineToSelection(_:)))
             }
             .keyboardShortcut("u", modifiers: [.control, .command])
             .disabled(!canApplyMarkup)
 
             Button("Strikethrough Selected Text") {
-                NSApp.sendAction(#selector(AnnotationPDFView.applyStrikethroughToSelection(_:)), to: nil, from: nil)
+                Self.sendToActivePDFView(#selector(AnnotationPDFView.applyStrikethroughToSelection(_:)))
             }
             .keyboardShortcut("x", modifiers: [.control, .command])
             .disabled(!canApplyMarkup)
+
+            Divider()
+
+            Button(selectedDeletableAnnotations.count > 1 ? "Delete Selected Annotations" : "Delete Selected Annotation") {
+                guard firstResponderUndo.activeEditableTextView() == nil else { return }
+                let targets = selectedDeletableAnnotations
+                guard !targets.isEmpty else { return }
+                Task {
+                    guard await AnnotationDeleteConfirmation.confirm(
+                        count: targets.count,
+                        from: NSApp.keyWindow ?? NSApp.mainWindow
+                    ) else { return }
+                    await documentManager.deleteAnnotations(targets)
+                }
+            }
+            .keyboardShortcut(.delete, modifiers: [])
+            .disabled(!canDeleteSelectedAnnotations)
         }
 
         CommandGroup(after: .help) {
@@ -138,5 +161,48 @@ struct ReaderCommands: Commands {
             && chromeState.hasMarkupSelection
             && !documentManager.isSavingAnnotation
             && documentManager.updatingAnnotationIDs.isEmpty
+    }
+
+    private var selectedDeletableAnnotations: [Annotation] {
+        guard !documentManager.selectedAnnotationIDs.isEmpty else { return [] }
+        return documentManager.annotations.filter {
+            documentManager.selectedAnnotationIDs.contains($0.id) && $0.sourceID != nil
+        }
+    }
+
+    private var canDeleteSelectedAnnotations: Bool {
+        documentManager.document != nil
+            && !firstResponderUndo.isEditingText
+            && !selectedDeletableAnnotations.isEmpty
+            && !documentManager.isSavingAnnotation
+            && documentManager.updatingAnnotationIDs.isEmpty
+    }
+
+    @MainActor
+    static func sendToActivePDFView(_ action: Selector) {
+        if let pdfView = activePDFView() {
+            NSApp.sendAction(action, to: pdfView, from: nil)
+        } else {
+            NSApp.sendAction(action, to: nil, from: nil)
+        }
+    }
+
+    @MainActor
+    static func activePDFView(in window: NSWindow? = NSApp?.keyWindow ?? NSApp?.mainWindow) -> AnnotationPDFView? {
+        guard let root = window?.contentView else { return nil }
+        return findPDFView(in: root)
+    }
+
+    @MainActor
+    private static func findPDFView(in view: NSView) -> AnnotationPDFView? {
+        if let pdfView = view as? AnnotationPDFView {
+            return pdfView
+        }
+        for subview in view.subviews {
+            if let match = findPDFView(in: subview) {
+                return match
+            }
+        }
+        return nil
     }
 }

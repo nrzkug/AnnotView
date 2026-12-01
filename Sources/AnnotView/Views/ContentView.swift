@@ -69,7 +69,10 @@ struct ContentView: View {
                 .environment(documentManager)
                 .environment(chromeState)
         } tools: {
-            AnnotationToolControlView(chromeState: chromeState)
+            AnnotationToolControlView(
+                chromeState: chromeState,
+                isEnabled: documentManager.document != nil
+            )
         }
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 720, minHeight: 500)
@@ -97,7 +100,17 @@ struct ContentView: View {
         ) { notification in
             if let view = notification.object as? AnnotationPDFView,
                view.document === documentManager.document {
-                chromeState.hasMarkupSelection = view.markupSelection() != nil
+                let hasSelection: Bool
+                if let selection = view.currentSelection,
+                   let firstPage = selection.pages.first {
+                    let bounds = selection.bounds(for: firstPage)
+                    hasSelection = bounds.width > 0.01 && bounds.height > 0.01
+                } else {
+                    hasSelection = false
+                }
+                if chromeState.hasMarkupSelection != hasSelection {
+                    chromeState.hasMarkupSelection = hasSelection
+                }
             }
         }
         .onChange(of: documentManager.documentURL) {
@@ -132,12 +145,23 @@ private struct MainReaderPaneView: View {
     @Environment(ReaderChromeState.self) private var chromeState
     @Environment(PDFSearchController.self) private var searchController
     @FocusState private var searchFieldIsFocused: Bool
-    @State private var searchEscapeMonitor: Any?
+    @State private var escapeMonitor: Any?
+    @State private var hostWindow: NSWindow?
 
     var body: some View {
         reader
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .underPageBackgroundColor))
+            .background(PaneWindowAccessor(window: $hostWindow))
+            .onAppear {
+                installEscapeMonitor()
+            }
+            .onDisappear {
+                removeEscapeMonitor()
+            }
+            .onChange(of: hostWindow) { _, _ in
+                installEscapeMonitor()
+            }
             .onChange(of: searchController.query) { _, query in
                 if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     searchController.reset()
@@ -145,7 +169,7 @@ private struct MainReaderPaneView: View {
             }
             .onChange(of: chromeState.searchIsPresented) { _, isPresented in
                 if isPresented {
-                    focusSearchField()
+                    focusSearchField(selectAll: true)
                 } else {
                     searchFieldIsFocused = false
                     searchController.query = ""
@@ -153,7 +177,7 @@ private struct MainReaderPaneView: View {
             }
             .onChange(of: chromeState.searchFocusRequestID) { _, _ in
                 if chromeState.searchIsPresented {
-                    focusSearchField()
+                    focusSearchField(selectAll: true)
                 }
             }
     }
@@ -186,10 +210,18 @@ private struct MainReaderPaneView: View {
                     Task { await documentManager.createMarkup(kind: kind, selection: selection) }
                 },
                 onCreateNoteRequest: { location in
-                    Task { await documentManager.createNote(at: location) }
+                    Task {
+                        if let created = await documentManager.createNote(at: location) {
+                            documentManager.edit(annotation: created)
+                        }
+                    }
                 },
                 onCreateInsertTextRequest: { location in
-                    Task { await documentManager.createCaret(at: location) }
+                    Task {
+                        if let created = await documentManager.createCaret(at: location) {
+                            documentManager.edit(annotation: created)
+                        }
+                    }
                 },
                 onUpdateAnnotation: { annotation, contents in
                     await documentManager.updateAnnotation(
@@ -274,11 +306,28 @@ private struct MainReaderPaneView: View {
                     .font(.system(size: 12.5))
                     .focused($searchFieldIsFocused)
                     .onSubmit {
-                        if !searchController.results.isEmpty && !searchController.isSearching {
-                            documentManager.selectNextSearchResult()
+                        let shiftHeld = NSEvent.modifierFlags.contains(.shift)
+                        if searchController.hasCompletedSearch,
+                           !searchController.results.isEmpty,
+                           !searchController.isSearching {
+                            if shiftHeld {
+                                documentManager.selectPreviousSearchResult()
+                            } else {
+                                documentManager.selectNextSearchResult()
+                            }
                         } else {
                             documentManager.performSearchAsync()
                         }
+                    }
+                    .onKeyPress(keys: [.return]) { press in
+                        guard press.modifiers.contains(.shift),
+                              searchController.hasCompletedSearch,
+                              !searchController.results.isEmpty,
+                              !searchController.isSearching else {
+                            return .ignored
+                        }
+                        documentManager.selectPreviousSearchResult()
+                        return .handled
                     }
                     .onKeyPress(.escape) {
                         chromeState.searchIsPresented = false
@@ -302,6 +351,7 @@ private struct MainReaderPaneView: View {
                         help: "Clear search"
                     ) {
                         searchController.query = ""
+                        focusSearchField(selectAll: false)
                     }
                 }
             }
@@ -369,11 +419,7 @@ private struct MainReaderPaneView: View {
         .glassEffect(.regular, in: Capsule())
         .fixedSize()
         .onAppear {
-            installSearchEscapeMonitor()
-            focusSearchField()
-        }
-        .onDisappear {
-            removeSearchEscapeMonitor()
+            focusSearchField(selectAll: true)
         }
         .task(id: searchController.query) {
             let trimmed = searchController.query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -384,39 +430,58 @@ private struct MainReaderPaneView: View {
         }
     }
 
-    private func focusSearchField() {
+    private func focusSearchField(selectAll: Bool) {
         searchFieldIsFocused = false
         DispatchQueue.main.async {
             guard chromeState.searchIsPresented else { return }
             searchFieldIsFocused = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                guard chromeState.searchIsPresented, !searchFieldIsFocused else { return }
-                searchFieldIsFocused = true
+                guard chromeState.searchIsPresented else { return }
+                if !searchFieldIsFocused {
+                    searchFieldIsFocused = true
+                }
+                if selectAll,
+                   let window = hostWindow ?? NSApp.keyWindow,
+                   let editor = window.firstResponder as? NSTextView,
+                   !editor.string.isEmpty {
+                    editor.selectAll(nil)
+                }
             }
         }
     }
 
-    private func installSearchEscapeMonitor() {
-        removeSearchEscapeMonitor()
-        searchEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [chromeState] event in
+    private func installEscapeMonitor() {
+        removeEscapeMonitor()
+        let targetWindow = hostWindow
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [chromeState, weak targetWindow] event in
             guard event.keyCode == 53,
                   event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
-                  chromeState.searchIsPresented,
-                  event.window === NSApp.mainWindow,
-                  event.window?.attachedSheet == nil else {
+                  let targetWindow,
+                  event.window === targetWindow,
+                  targetWindow.attachedSheet == nil else {
                 return event
             }
-            Task { @MainActor in
-                chromeState.searchIsPresented = false
+            if chromeState.searchIsPresented {
+                Task { @MainActor in
+                    chromeState.searchIsPresented = false
+                }
+                return nil
             }
-            return nil
+            if chromeState.annotationTool != .selection,
+               !(targetWindow.firstResponder is NSTextView) {
+                Task { @MainActor in
+                    chromeState.annotationTool = .selection
+                }
+                return nil
+            }
+            return event
         }
     }
 
-    private func removeSearchEscapeMonitor() {
-        if let monitor = searchEscapeMonitor {
+    private func removeEscapeMonitor() {
+        if let monitor = escapeMonitor {
             NSEvent.removeMonitor(monitor)
-            searchEscapeMonitor = nil
+            escapeMonitor = nil
         }
     }
 
@@ -554,8 +619,42 @@ extension AnnotationTool {
     }
 }
 
+private struct PaneWindowAccessor: NSViewRepresentable {
+    @Binding var window: NSWindow?
+
+    func makeNSView(context: Context) -> WindowObserverView {
+        let view = WindowObserverView()
+        view.onWindowChange = { newWindow in
+            DispatchQueue.main.async {
+                if self.window !== newWindow {
+                    self.window = newWindow
+                }
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowObserverView, context: Context) {
+        if let currentWindow = nsView.window, window !== currentWindow {
+            DispatchQueue.main.async {
+                self.window = currentWindow
+            }
+        }
+    }
+
+    final class WindowObserverView: NSView {
+        var onWindowChange: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+}
+
 private struct AnnotationToolControlView: View {
     @Bindable var chromeState: ReaderChromeState
+    let isEnabled: Bool
 
     var body: some View {
         Group {
@@ -573,6 +672,8 @@ private struct AnnotationToolControlView: View {
                     .fixedSize()
             }
         }
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.45)
     }
 
     private var annotationToolPicker: some View {

@@ -83,10 +83,26 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
     }
 
     func reconcile(availableAnnotationIDs: Set<UUID>) {
-        guard let annotationID = activePopover?.annotationID,
-              !availableAnnotationIDs.contains(annotationID) else { return }
-        pendingShow = nil
-        closeCurrentPopover(commitPendingEdit: false)
+        guard let annotationID = activePopover?.annotationID else { return }
+        guard availableAnnotationIDs.contains(annotationID) else {
+            pendingShow = nil
+            closeCurrentPopover(commitPendingEdit: false)
+            return
+        }
+        guard let hostView, let current = positionedAnnotation else { return }
+        let live = hostView.liveAnnotation(id: annotationID, fallback: current)
+        guard live != current else { return }
+
+        let boundsChanged = live.bounds != current.bounds
+        positionedAnnotation = live
+        if let controller = popover?.contentViewController as? NSHostingController<AnnotationPreviewSwapView> {
+            var updatedConfig = controller.rootView.model.configuration
+            updatedConfig.annotation = live
+            controller.rootView.model.configuration = updatedConfig
+        }
+        if boundsChanged {
+            reposition()
+        }
     }
 
     func reset() {
@@ -234,11 +250,25 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             onStatusMenuTracking: { [weak self] isTracking in
                 self?.setStatusMenuTracking(isTracking)
             },
+            onEditingChanged: { [weak self] isEditing in
+                self?.updateEditingState(isEditing, for: presentationID)
+            },
             onDismiss: { [weak self] in
                 guard let self, self.activePopover?.presentationID == presentationID else { return }
                 self.dismiss()
             }
         )
+    }
+
+    private func updateEditingState(_ isEditing: Bool, for presentationID: UUID) {
+        guard var active = activePopover, active.presentationID == presentationID else { return }
+        if isEditing {
+            active.kind = .editor
+            hoverDismissTask?.cancel()
+        } else if active.kind == .editor {
+            active.kind = .preview(pinned: true)
+        }
+        activePopover = active
     }
 
     private func setStatusMenuTracking(_ isTracking: Bool) {
@@ -293,9 +323,25 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
 
     private func showEditor(_ annotation: Annotation, on page: PDFPage) {
         if activePopover?.annotationID == annotation.id,
-           activePopover?.kind == .editor,
            popover?.isShown == true {
-            return
+            if activePopover?.kind == .editor {
+                return
+            }
+            if let popover,
+               let controller = popover.contentViewController as? NSHostingController<AnnotationPreviewSwapView> {
+                var active = activePopover!
+                active.kind = .editor
+                activePopover = active
+                positionedAnnotation = annotation
+                positionedPage = page
+                hoverDismissTask?.cancel()
+                var updatedConfig = controller.rootView.model.configuration
+                updatedConfig.annotation = annotation
+                updatedConfig.startEditing = true
+                updatedConfig.editRequestID &+= 1
+                controller.rootView.model.configuration = updatedConfig
+                return
+            }
         }
 
         let presentationID = UUID()
@@ -427,13 +473,20 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
     /// and paint the popover frame (rounded rect + arrow) in the text
     /// background colour instead.
     private func applyOpaqueCardStyle(to popover: NSPopover) {
+        if let appearance = hostView?.window?.effectiveAppearance {
+            popover.appearance = appearance
+        }
         guard let frameView = popover.contentViewController?.view.superview else { return }
         for view in frameView.subviews
         where String(describing: type(of: view)).contains("Glass") {
             view.isHidden = true
         }
         frameView.wantsLayer = true
-        frameView.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+        var resolvedColor: CGColor?
+        frameView.effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolvedColor = NSColor.textBackgroundColor.cgColor
+        }
+        frameView.layer?.backgroundColor = resolvedColor
     }
 
     func dismiss() {

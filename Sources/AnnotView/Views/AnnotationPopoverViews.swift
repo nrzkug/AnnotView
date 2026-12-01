@@ -4,9 +4,11 @@ import SwiftUI
 /// Everything a preview popover needs to render and report back for one
 /// annotation. Kept as a value so a visible popover can swap previews in place.
 struct AnnotationPreviewConfiguration {
-    let annotation: Annotation
+    var annotation: Annotation
     /// Opens the card with its comment editor already active.
-    let startEditing: Bool
+    var startEditing: Bool
+    /// Monotonic counter bumped when an already-open preview is asked to enter edit mode.
+    var editRequestID: Int = 0
     let onSave: @MainActor (String) async -> Bool
     let onUpdateStatus: @MainActor (Annotation.Status) async -> Bool
     let onHeightChange: @MainActor (CGFloat) -> Void
@@ -14,6 +16,8 @@ struct AnnotationPreviewConfiguration {
     let onPin: @MainActor () -> Void
     /// Temporary popover behaviour override while a status menu is tracking.
     let onStatusMenuTracking: @MainActor (Bool) -> Void
+    /// Reports transitions into or out of inline editing so coordinator state stays in sync.
+    var onEditingChanged: @MainActor (Bool) -> Void = { _ in }
     /// Dismisses the popover (e.g. when cancelling or saving leaves no comment to preview).
     let onDismiss: @MainActor () -> Void
 }
@@ -56,11 +60,13 @@ struct AnnotationPreviewSwapView: View {
             AnnotationPopoverView(
                 annotation: model.configuration.annotation,
                 startEditing: model.configuration.startEditing,
+                editRequestID: model.configuration.editRequestID,
                 onSave: model.configuration.onSave,
                 onUpdateStatus: model.configuration.onUpdateStatus,
                 onHeightChange: model.configuration.onHeightChange,
                 onPin: model.configuration.onPin,
                 onStatusMenuTracking: model.configuration.onStatusMenuTracking,
+                onEditingChanged: model.configuration.onEditingChanged,
                 onDismiss: model.configuration.onDismiss,
                 onPendingEditChange: { contents in
                     if let contents {
@@ -86,11 +92,13 @@ struct AnnotationPreviewSwapView: View {
 
 struct AnnotationPopoverView: View {
     let annotation: Annotation
+    let editRequestID: Int
     let onSave: @MainActor (String) async -> Bool
     let onUpdateStatus: @MainActor (Annotation.Status) async -> Bool
     let onHeightChange: @MainActor (CGFloat) -> Void
     let onPin: @MainActor () -> Void
     let onStatusMenuTracking: @MainActor (Bool) -> Void
+    let onEditingChanged: @MainActor (Bool) -> Void
     let onDismiss: @MainActor () -> Void
     let onPendingEditChange: @MainActor (String?) -> Void
 
@@ -99,6 +107,7 @@ struct AnnotationPopoverView: View {
     @State private var isEditing = false
     @State private var draft = ""
     @State private var isSaving = false
+    @State private var isUpdatingStatus = false
     @State private var copied = false
     @State private var fullTextHeight: CGFloat?
     @State private var hoveringCopy = false
@@ -116,20 +125,24 @@ struct AnnotationPopoverView: View {
     init(
         annotation: Annotation,
         startEditing: Bool = false,
+        editRequestID: Int = 0,
         onSave: @escaping @MainActor (String) async -> Bool,
         onUpdateStatus: @escaping @MainActor (Annotation.Status) async -> Bool,
         onHeightChange: @escaping @MainActor (CGFloat) -> Void,
         onPin: @escaping @MainActor () -> Void,
         onStatusMenuTracking: @escaping @MainActor (Bool) -> Void,
+        onEditingChanged: @escaping @MainActor (Bool) -> Void = { _ in },
         onDismiss: @escaping @MainActor () -> Void = {},
         onPendingEditChange: @escaping @MainActor (String?) -> Void = { _ in }
     ) {
         self.annotation = annotation
+        self.editRequestID = editRequestID
         self.onSave = onSave
         self.onUpdateStatus = onUpdateStatus
         self.onHeightChange = onHeightChange
         self.onPin = onPin
         self.onStatusMenuTracking = onStatusMenuTracking
+        self.onEditingChanged = onEditingChanged
         self.onDismiss = onDismiss
         self.onPendingEditChange = onPendingEditChange
         let contents = annotation.contents?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -151,6 +164,22 @@ struct AnnotationPopoverView: View {
         .frame(width: Self.width, alignment: .leading)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             onHeightChange(height)
+        }
+        .onChange(of: annotation.status) { _, newStatus in
+            if !isUpdatingStatus {
+                status = newStatus
+            }
+        }
+        .onChange(of: annotation.contents) { _, newContents in
+            let normalized = newContents?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let previousComment = commentText
+            commentText = normalized
+            if !isEditing || draft.trimmingCharacters(in: .whitespacesAndNewlines) == previousComment {
+                draft = normalized
+            }
+        }
+        .onChange(of: editRequestID) { _, _ in
+            beginEditing()
         }
     }
 
@@ -177,16 +206,28 @@ struct AnnotationPopoverView: View {
 
             if isEditing {
                 HStack(spacing: 6) {
-                    GhostIconButton(icon: "x", help: "Cancel editing (Esc)", tint: .secondary) {
-                        cancelEditing()
-                    }
                     GhostIconButton(
-                        icon: "check",
-                        help: "Save comment (⌘↩)",
-                        tint: .accentColor,
+                        icon: "x",
+                        help: "Cancel editing (Esc)",
+                        tint: .secondary,
                         enabled: !isSaving
                     ) {
-                        commitEditing()
+                        cancelEditing()
+                    }
+                    if isSaving {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 28, height: 28)
+                            .accessibilityLabel("Saving comment")
+                    } else {
+                        GhostIconButton(
+                            icon: "check",
+                            help: "Save comment (⌘↩)",
+                            tint: .accentColor,
+                            enabled: !isSaving
+                        ) {
+                            commitEditing()
+                        }
                     }
                 }
             } else {
@@ -218,6 +259,8 @@ struct AnnotationPopoverView: View {
                     .frame(width: 15, height: 15)
             }
             .frame(width: 27, height: 27)
+            .accessibilityLabel(annotation.kind.displayName)
+            .help(annotation.kind.displayName)
     }
 
     private var copyButton: some View {
@@ -260,6 +303,8 @@ struct AnnotationPopoverView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
+        .disabled(isSaving || isUpdatingStatus)
+        .opacity((isSaving || isUpdatingStatus) ? 0.55 : 1)
         .onHover { hoveringStatus = $0 }
         .accessibilityLabel("Review status: \(status.displayName)")
         .help("\(status.displayName): \(status.help)")
@@ -379,7 +424,8 @@ struct AnnotationPopoverView: View {
     }
 
     private var dateText: String {
-        guard let date = annotation.createdDate else { return "No date" }
+        guard let date = annotation.createdDate,
+              Calendar.current.component(.year, from: date) >= 1980 else { return "No date" }
         return date.formatted(date: .abbreviated, time: .shortened)
             .replacingOccurrences(of: " at ", with: " · ")
     }
@@ -411,6 +457,7 @@ struct AnnotationPopoverView: View {
         guard !isEditing else { return }
         draft = commentText
         isEditing = true
+        onEditingChanged(true)
         onPendingEditChange(nil)
     }
 
@@ -418,11 +465,13 @@ struct AnnotationPopoverView: View {
         guard !isSaving else { return }
         onPendingEditChange(nil)
         if commentText.isEmpty {
+            onEditingChanged(false)
             onDismiss()
             return
         }
         draft = commentText
         isEditing = false
+        onEditingChanged(false)
     }
 
     private func commitEditing() {
@@ -436,9 +485,11 @@ struct AnnotationPopoverView: View {
             if saved {
                 commentText = next
                 if next.isEmpty {
+                    onEditingChanged(false)
                     onDismiss()
                 } else {
                     isEditing = false
+                    onEditingChanged(false)
                 }
             } else {
                 syncPendingEdit(
@@ -466,11 +517,13 @@ struct AnnotationPopoverView: View {
     }
 
     private func applyStatus(_ next: Annotation.Status) {
-        guard next != status else { return }
+        guard next != status, !isUpdatingStatus else { return }
         let previous = status
         status = next
+        isUpdatingStatus = true
         Task {
             let saved = await onUpdateStatus(next)
+            isUpdatingStatus = false
             if !saved { status = previous }
         }
     }
@@ -534,6 +587,7 @@ private struct GhostIconButton: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
         .onHover { value in
             if let isHovering {
                 isHovering.wrappedValue = value
@@ -551,6 +605,22 @@ private final class InlineCommentTextView: NSTextView {
     var onSubmit: (() -> Void)?
     private var didFocus = false
 
+    override func becomeFirstResponder() -> Bool {
+        let result = super.becomeFirstResponder()
+        if result {
+            NotificationCenter.default.post(name: .annotViewFirstResponderDidChange, object: self)
+        }
+        return result
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let result = super.resignFirstResponder()
+        if result {
+            NotificationCenter.default.post(name: .annotViewFirstResponderDidChange, object: self)
+        }
+        return result
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil, !didFocus else { return }
@@ -558,7 +628,7 @@ private final class InlineCommentTextView: NSTextView {
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window else { return }
             window.makeFirstResponder(self)
-            self.setSelectedRange(NSRange(location: self.string.count, length: 0))
+            self.setSelectedRange(NSRange(location: (self.string as NSString).length, length: 0))
         }
     }
 
@@ -596,7 +666,7 @@ private struct InlineCommentEditor: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
-        scroll.hasVerticalScroller = false
+        scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
         scroll.contentView.drawsBackground = false

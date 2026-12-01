@@ -42,4 +42,11 @@ struct AppearanceSettingsTests {
         settings.defaultAuthorName = "Alex Reviewer"
         #expect(defaults.string(forKey: "testAuthor") == "Alex Reviewer")
     }
+
+    @Test @MainActor
+    func mapsAppAppearanceToNSAppearance() {
+        #expect(AppAppearance.system.nsAppearance == nil)
+        #expect(AppAppearance.light.nsAppearance?.name == .aqua)
+        #expect(AppAppearance.dark.nsAppearance?.name == .darkAqua)
+    }
 }

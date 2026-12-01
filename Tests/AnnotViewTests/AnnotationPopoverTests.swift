@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import SwiftUI
 import Testing
 @testable import AnnotView
@@ -119,6 +120,96 @@ struct AnnotationPopoverTests {
         )
         #expect(pending == nil)
         #expect(savedValues.isEmpty)
+    }
+
+    @Test
+    func emojiCommentPlacesCursorAtUTF16EndAndEnablesVerticalScroller() async throws {
+        let emojiComment = "Check figure 👍🎉"
+        var selectedLocation: Int?
+        var hasVerticalScroller: Bool?
+
+        _ = try await runEditorAction(initialContents: emojiComment) { textView in
+            selectedLocation = textView.selectedRange().location
+            hasVerticalScroller = textView.enclosingScrollView?.hasVerticalScroller
+        }
+
+        #expect(selectedLocation == (emojiComment as NSString).length)
+        #expect(selectedLocation != emojiComment.count)
+        #expect(hasVerticalScroller == true)
+    }
+
+    @Test
+    func reconcileUpdatesOpenPopoverAndExplicitEditReentersAfterSave() async throws {
+        let pdfView = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 800))
+        let document = makeSinglePagePDF()
+        let page = try #require(document.page(at: 0))
+        pdfView.document = document
+
+        let annotationID = UUID()
+        let initial = Annotation(
+            id: annotationID,
+            sourceID: "10 0 R",
+            kind: .highlight,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 500, width: 140, height: 20),
+            contents: "Initial comment",
+            author: "Reviewer",
+            status: .none
+        )
+        pdfView.overlayAnnotations = [0: [initial]]
+        pdfView.onUpdateAnnotation = { _, _ in true }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = pdfView
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        let coordinator = AnnotationPopoverCoordinator(hostView: pdfView)
+        defer { coordinator.reset() }
+
+        // Open in explicit edit mode
+        coordinator.handle(initial, on: page, request: .explicitEdit)
+        #expect(coordinator.policyContext == .editor)
+        try await Task.sleep(for: .milliseconds(120))
+
+        // Simulate external status & comment update (e.g. sidebar status change / undo)
+        var updated = initial
+        updated.status = .accepted
+        updated.contents = "Updated via undo"
+        pdfView.overlayAnnotations = [0: [updated]]
+        coordinator.reconcile(availableAnnotationIDs: [annotationID])
+        #expect(coordinator.presentedAnnotationID == annotationID)
+
+        // Cancel editing -> should transition coordinator out of .editor to .pinnedPreview
+        let popoverWindow = NSApp.windows.first { $0 !== window && $0.isVisible }
+        if let contentView = popoverWindow?.contentView,
+           let textView = firstTextView(in: contentView) {
+            textView.cancelOperation(nil)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(coordinator.policyContext == .pinnedPreview)
+
+            // Invoking explicitEdit again on the same annotation must re-enter .editor
+            coordinator.handle(updated, on: page, request: .explicitEdit)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(coordinator.policyContext == .editor)
+        }
+    }
+
+    private func makeSinglePagePDF() -> PDFDocument {
+        let data = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let consumer = CGDataConsumer(data: data as CFMutableData)!
+        let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)!
+        context.beginPDFPage(nil)
+        context.endPDFPage()
+        context.closePDF()
+        return PDFDocument(data: data as Data)!
     }
 
     private func runCoordinatorPopover(

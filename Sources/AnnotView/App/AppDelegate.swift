@@ -17,58 +17,142 @@ struct AnnotViewApp: App {
                 chromeState: model.chromeState,
                 searchController: model.documentManager.searchController,
                 updater: model.updater,
-                appearanceSettings: model.appearanceSettings
+                appearanceSettings: model.appearanceSettings,
+                firstResponderUndo: model.firstResponderUndo
             )
-            AnnotationUndoCommands(documentManager: model.documentManager)
+            AnnotationUndoCommands(
+                documentManager: model.documentManager,
+                firstResponderUndo: model.firstResponderUndo
+            )
         }
+    }
+}
+
+extension Notification.Name {
+    static let annotViewFirstResponderDidChange = Notification.Name("AnnotView.firstResponderDidChange")
+}
+
+@MainActor
+@Observable
+final class FirstResponderUndoState {
+    private(set) var isEditingText = false
+    private(set) var canUndoText = false
+    private(set) var canRedoText = false
+    private(set) var undoMenuTitle = "Undo"
+    private(set) var redoMenuTitle = "Redo"
+
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var firstResponderObservation: NSKeyValueObservation?
+    @ObservationIgnored private weak var observedWindow: NSWindow?
+
+    init() {
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSText.didBeginEditingNotification,
+            NSText.didEndEditingNotification,
+            NSText.didChangeNotification,
+            .NSUndoManagerDidUndoChange,
+            .NSUndoManagerDidRedoChange,
+            .NSUndoManagerDidCloseUndoGroup,
+            .annotViewFirstResponderDidChange,
+        ]
+        observers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refresh()
+                }
+            }
+        }
+        refresh()
+    }
+
+    isolated deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func refresh() {
+        let keyWindow = NSApp?.keyWindow
+        if observedWindow !== keyWindow {
+            observedWindow = keyWindow
+            firstResponderObservation = keyWindow?.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.refresh()
+                }
+            }
+        }
+
+        let textView = activeEditableTextView(in: keyWindow)
+        let nextIsEditing = textView != nil
+        let undoManager = textView?.undoManager
+        let nextCanUndo = undoManager?.canUndo ?? false
+        let nextCanRedo = undoManager?.canRedo ?? false
+        let nextUndoTitle = undoManager?.undoMenuItemTitle ?? "Undo"
+        let nextRedoTitle = undoManager?.redoMenuItemTitle ?? "Redo"
+
+        if isEditingText != nextIsEditing { isEditingText = nextIsEditing }
+        if canUndoText != nextCanUndo { canUndoText = nextCanUndo }
+        if canRedoText != nextCanRedo { canRedoText = nextCanRedo }
+        if undoMenuTitle != nextUndoTitle { undoMenuTitle = nextUndoTitle }
+        if redoMenuTitle != nextRedoTitle { redoMenuTitle = nextRedoTitle }
+    }
+
+    func activeEditableTextView(in window: NSWindow? = NSApp?.keyWindow) -> NSTextView? {
+        guard let textView = window?.firstResponder as? NSTextView,
+              textView.isEditable else { return nil }
+        return textView
     }
 }
 
 private struct AnnotationUndoCommands: Commands {
     var documentManager: PDFDocumentManager
+    var firstResponderUndo: FirstResponderUndoState
 
     var body: some Commands {
         CommandGroup(replacing: .undoRedo) {
-            Button(activeTextUndoManager == nil ? documentManager.undoAnnotationTitle : "Undo") {
-                if let undoManager = activeTextUndoManager {
+            Button(firstResponderUndo.isEditingText ? firstResponderUndo.undoMenuTitle : documentManager.undoAnnotationTitle) {
+                if let undoManager = firstResponderUndo.activeEditableTextView()?.undoManager {
                     undoManager.undo()
+                    firstResponderUndo.refresh()
                     return
                 }
                 Task { await documentManager.undoAnnotationChange() }
             }
             .keyboardShortcut("z", modifiers: .command)
-            .disabled(documentManager.isSavingAnnotation || !documentManager.updatingAnnotationIDs.isEmpty || undoIsDisabled)
+            .disabled(undoIsDisabled)
 
-            Button(activeTextUndoManager == nil ? documentManager.redoAnnotationTitle : "Redo") {
-                if let undoManager = activeTextUndoManager {
+            Button(firstResponderUndo.isEditingText ? firstResponderUndo.redoMenuTitle : documentManager.redoAnnotationTitle) {
+                if let undoManager = firstResponderUndo.activeEditableTextView()?.undoManager {
                     undoManager.redo()
+                    firstResponderUndo.refresh()
                     return
                 }
                 Task { await documentManager.redoAnnotationChange() }
             }
             .keyboardShortcut("z", modifiers: [.command, .shift])
-            .disabled(documentManager.isSavingAnnotation || !documentManager.updatingAnnotationIDs.isEmpty || redoIsDisabled)
+            .disabled(redoIsDisabled)
         }
     }
 
     private var undoIsDisabled: Bool {
-        if let undoManager = activeTextUndoManager {
-            return !undoManager.canUndo
+        if firstResponderUndo.isEditingText {
+            return !firstResponderUndo.canUndoText
         }
-        return !documentManager.canUndoAnnotationChange
+        return documentManager.isSavingAnnotation
+            || !documentManager.updatingAnnotationIDs.isEmpty
+            || !documentManager.canUndoAnnotationChange
     }
 
     private var redoIsDisabled: Bool {
-        if let undoManager = activeTextUndoManager {
-            return !undoManager.canRedo
+        if firstResponderUndo.isEditingText {
+            return !firstResponderUndo.canRedoText
         }
-        return !documentManager.canRedoAnnotationChange
-    }
-
-    private var activeTextUndoManager: UndoManager? {
-        guard let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
-              textView.isEditable else { return nil }
-        return textView.undoManager
+        return documentManager.isSavingAnnotation
+            || !documentManager.updatingAnnotationIDs.isEmpty
+            || !documentManager.canRedoAnnotationChange
     }
 }
 
@@ -82,6 +166,7 @@ final class AnnotViewApplicationModel {
     var chromeState: ReaderChromeState
     let appearanceSettings = AppearanceSettings()
     let updater = AppUpdater()
+    let firstResponderUndo = FirstResponderUndoState()
 
     private let defaultDocumentManager = PDFDocumentManager()
     private let defaultChromeState = ReaderChromeState()
@@ -114,6 +199,7 @@ final class AnnotViewAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        AnnotViewApplicationModel.shared.appearanceSettings.applyToApplication()
         NSApp.activate(ignoringOtherApps: true)
         AnnotViewApplicationModel.shared.updater.start()
 
