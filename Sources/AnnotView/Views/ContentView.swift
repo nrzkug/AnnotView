@@ -475,10 +475,6 @@ private struct MainReaderPaneView: View {
         .frame(height: 36)
         .glassEffect(.regular, in: Capsule())
         .fixedSize()
-        .animation(
-            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
-            value: searchController.resultSummary
-        )
         .onAppear {
             focusSearchField(selectAll: true)
         }

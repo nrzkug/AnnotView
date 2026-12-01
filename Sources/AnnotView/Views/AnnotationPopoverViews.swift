@@ -497,9 +497,7 @@ struct AnnotationPopoverView: View {
     private func beginEditing() {
         guard !isEditing else { return }
         draft = commentText
-        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
-            isEditing = true
-        }
+        isEditing = true
         onEditingChanged(true)
         onPendingEditChange(nil)
     }
@@ -513,9 +511,7 @@ struct AnnotationPopoverView: View {
             return
         }
         draft = commentText
-        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
-            isEditing = false
-        }
+        isEditing = false
         onEditingChanged(false)
     }
 
@@ -533,9 +529,7 @@ struct AnnotationPopoverView: View {
                     onEditingChanged(false)
                     onDismiss()
                 } else {
-                    ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
-                        isEditing = false
-                    }
+                    isEditing = false
                     onEditingChanged(false)
                 }
             } else {

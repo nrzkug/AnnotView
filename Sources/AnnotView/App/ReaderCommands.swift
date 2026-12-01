@@ -181,9 +181,8 @@ struct ReaderCommands: Commands {
         in chromeState: ReaderChromeState,
         reduceMotion: Bool = ReaderMotion.systemReduceMotion
     ) {
-        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
-            chromeState.thumbnailSidebarIsPresented.toggle()
-        }
+        _ = reduceMotion
+        chromeState.thumbnailSidebarIsPresented.toggle()
     }
 
     @MainActor
@@ -191,9 +190,8 @@ struct ReaderCommands: Commands {
         in chromeState: ReaderChromeState,
         reduceMotion: Bool = ReaderMotion.systemReduceMotion
     ) {
-        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
-            chromeState.inspectorIsPresented.toggle()
-        }
+        _ = reduceMotion
+        chromeState.inspectorIsPresented.toggle()
     }
 
     @MainActor

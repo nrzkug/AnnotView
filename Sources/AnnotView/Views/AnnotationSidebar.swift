@@ -119,12 +119,8 @@ struct AnnotationSidebar: View {
                         }
                     }
                     .animation(
-                        ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+                        ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
                         value: current.threads.isEmpty
-                    )
-                    .animation(
-                        ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
-                        value: statusFilter
                     )
                 }
             }
@@ -151,12 +147,10 @@ struct AnnotationSidebar: View {
     }
 
     private func togglePage(_ pageIndex: Int) {
-        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
-            if collapsedPages.contains(pageIndex) {
-                collapsedPages.remove(pageIndex)
-            } else {
-                collapsedPages.insert(pageIndex)
-            }
+        if collapsedPages.contains(pageIndex) {
+            collapsedPages.remove(pageIndex)
+        } else {
+            collapsedPages.insert(pageIndex)
         }
     }
 
@@ -294,9 +288,7 @@ struct AnnotationSidebar: View {
               anchor.window != nil else { return }
 
         filterMenuTarget.onSelect = { next in
-            ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
-                statusFilter = next
-            }
+            statusFilter = next
         }
         let menu = AnnotationStatusMenu.make(
             selection: statusFilter,
