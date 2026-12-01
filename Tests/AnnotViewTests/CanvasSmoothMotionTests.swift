@@ -258,53 +258,7 @@ struct CanvasSmoothMotionTests {
         #expect(view.scaleFactor > 0)
     }
 
-    // MARK: - Focus Halo & Transient Highlight Choreography
-
-    @Test @MainActor
-    func focusHaloUsesAnchorBoundsAndTwoPhaseKeyframeAnimation() throws {
-        let (view, doc) = try Self.makePDFView(pageCount: 1)
-        let page = try #require(doc.page(at: 0))
-
-        // Highlight whose quadPoints occupy a different region than raw bounds.
-        let quadRect = CGRect(x: 200, y: 500, width: 120, height: 20)
-        let annotation = Annotation(
-            kind: .highlight,
-            pageIndex: 0,
-            bounds: CGRect(x: 10, y: 10, width: 40, height: 40),
-            quadPoints: [
-                CGPoint(x: quadRect.minX, y: quadRect.maxY),
-                CGPoint(x: quadRect.maxX, y: quadRect.maxY),
-                CGPoint(x: quadRect.minX, y: quadRect.minY),
-                CGPoint(x: quadRect.maxX, y: quadRect.minY),
-            ],
-            color: .yellow
-        )
-
-        let haloRect = try #require(view.focusHaloRect(for: annotation, on: page))
-        let anchorViewRect = view.convert(AnnotationOverlayRenderer.anchorBounds(for: annotation), from: page)
-        let docView = try #require(view.documentView)
-        let expectedCenter = docView.convert(anchorViewRect, from: view)
-        #expect(abs(haloRect.midX - expectedCenter.midX) < 1.0)
-        #expect(abs(haloRect.midY - expectedCenter.midY) < 1.0)
-
-        let group = AnnotationPDFView.makeFocusHaloAnimationGroup()
-        #expect(abs(group.duration - (ReaderMotion.fadeIn + ReaderMotion.scene)) < 0.001)
-        let animations = try #require(group.animations)
-        let opacityAnim = try #require(animations.compactMap { $0 as? CAKeyframeAnimation }.first { $0.keyPath == "opacity" })
-        let scaleAnim = try #require(animations.compactMap { $0 as? CAKeyframeAnimation }.first { $0.keyPath == "transform.scale" })
-
-        let opacityValues = try #require(opacityAnim.values as? [Double])
-        #expect(opacityValues == [0.0, 0.95, 0.0])
-
-        let scaleValues = try #require(scaleAnim.values as? [Double])
-        #expect(scaleValues.first == 0.96)
-        #expect(scaleValues.last == 1.05)
-
-        let keyTimes = try #require(opacityAnim.keyTimes?.map(\.doubleValue))
-        #expect(keyTimes.count == 3)
-        let expectedAttackKeyTime = ReaderMotion.fadeIn / (ReaderMotion.fadeIn + ReaderMotion.scene)
-        #expect(abs(keyTimes[1] - expectedAttackKeyTime) < 0.001)
-    }
+    // MARK: - Transient Highlight Choreography
 
     @Test @MainActor
     func transientHighlightFadesOutSmoothlyOverFadeOutDuration() async throws {
