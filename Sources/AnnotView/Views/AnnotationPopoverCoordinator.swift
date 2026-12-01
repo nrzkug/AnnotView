@@ -286,7 +286,6 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
                 let target = NSSize(width: AnnotationPopoverView.width, height: ceil(height))
                 guard abs(popover.contentSize.height - target.height) > 0.5 else { return }
                 self.updatePopoverContentSize(popover, to: target)
-                self.applyOpaqueCardStyle(to: popover)
             },
             onPin: { [weak self] in
                 self?.pinCurrentPreview()
@@ -447,18 +446,12 @@ final class AnnotationPopoverCoordinator: NSObject, NSPopoverDelegate {
             || abs(popover.contentSize.width - target.width) > 0.5 else {
             return
         }
-        if ReaderMotion.systemReduceMotion {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0
-                context.allowsImplicitAnimation = false
-                popover.contentSize = target
-            }
-            return
-        }
+        // Always update NSPopover.contentSize in a single frame without implicit
+        // NSWindow resize animation: animating NSPopover.contentSize reallocates
+        // the popover backing store & shadow on every frame and drops below 30fps.
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = ReaderMotion.normal
-            context.timingFunction = ReaderMotion.easeOutTimingFunction()
-            context.allowsImplicitAnimation = true
+            context.duration = 0
+            context.allowsImplicitAnimation = false
             popover.contentSize = target
         }
     }

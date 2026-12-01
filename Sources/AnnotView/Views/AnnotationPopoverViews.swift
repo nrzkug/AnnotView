@@ -174,17 +174,11 @@ struct AnnotationPopoverView: View {
             header
             if isEditing {
                 editorSection
-                    .transition(sectionMorphTransition)
             } else {
                 commentSection
-                    .transition(sectionMorphTransition)
             }
         }
         .frame(width: Self.width, alignment: .leading)
-        .animation(
-            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
-            value: isEditing
-        )
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             onHeightChange(height)
         }
@@ -273,7 +267,7 @@ struct AnnotationPopoverView: View {
             statusPill
         }
         .animation(
-            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
+            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
             value: isEditing
         )
         .padding(.init(top: 12, leading: 14, bottom: 0, trailing: 12))
