@@ -2,12 +2,7 @@ import CoreGraphics
 import Foundation
 
 enum AnnotationTool: String, CaseIterable, Sendable {
-    case selection
-    case insertText
-    case highlight
-    case underline
-    case strikeout
-    case note
+    case selection, insertText, highlight, underline, strikeout, note
 
     var markupKind: Annotation.Kind? {
         switch self {
@@ -24,15 +19,8 @@ extension Notification.Name {
 }
 
 struct PDFMarkupQuad: Equatable, Sendable {
-    /// Acrobat's QuadPoints order: top-left, top-right, bottom-left, bottom-right.
-    let topLeft: CGPoint
-    let topRight: CGPoint
-    let bottomLeft: CGPoint
-    let bottomRight: CGPoint
-
-    var points: [CGPoint] {
-        [topLeft, topRight, bottomLeft, bottomRight]
-    }
+    let topLeft, topRight, bottomLeft, bottomRight: CGPoint
+    var points: [CGPoint] { [topLeft, topRight, bottomLeft, bottomRight] }
 }
 
 struct PDFMarkupPageSelection: Equatable, Sendable {
@@ -43,10 +31,7 @@ struct PDFMarkupPageSelection: Equatable, Sendable {
 struct PDFMarkupSelection: Equatable, Sendable {
     let pages: [PDFMarkupPageSelection]
     let selectedText: String
-
-    var isEmpty: Bool {
-        pages.allSatisfy(\.quads.isEmpty)
-    }
+    var isEmpty: Bool { pages.allSatisfy(\.quads.isEmpty) }
 }
 
 struct PDFPagePoint: Equatable, Sendable {
@@ -55,144 +40,55 @@ struct PDFPagePoint: Equatable, Sendable {
 }
 
 enum AnnotationMutation: Sendable {
-    case createMarkup(
-        kind: Annotation.Kind,
-        selection: PDFMarkupSelection,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date
-    )
-    case createNote(
-        location: PDFPagePoint,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date
-    )
-    case createCaret(
-        location: PDFPagePoint,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date
-    )
-    case update(
-        sourceID: String,
-        contents: String,
-        author: String,
-        color: Annotation.Color?,
-        modifiedAt: Date
-    )
+    case createMarkup(kind: Annotation.Kind, selection: PDFMarkupSelection, contents: String, author: String, color: Annotation.Color, createdAt: Date)
+    case createNote(location: PDFPagePoint, contents: String, author: String, color: Annotation.Color, createdAt: Date)
+    case createCaret(location: PDFPagePoint, contents: String, author: String, color: Annotation.Color, createdAt: Date)
+    case update(sourceID: String, contents: String, author: String, color: Annotation.Color?, modifiedAt: Date)
     case move(sourceID: String, rect: CGRect, modifiedAt: Date)
     case delete(sourceID: String)
 }
 
 protocol AnnotationWriting: Sendable {
-    /// Applies every mutation to one in-memory document and replaces the PDF only
-    /// after the complete batch succeeds.
     func perform(_ mutations: [AnnotationMutation], in documentURL: URL) async throws
 }
 
 extension AnnotationWriting {
-    func createMarkup(
-        in documentURL: URL,
-        kind: Annotation.Kind,
-        selection: PDFMarkupSelection,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date
-    ) async throws {
-        try await perform(
-            [.createMarkup(
-                kind: kind,
-                selection: selection,
-                contents: contents,
-                author: author,
-                color: color,
-                createdAt: createdAt
-            )],
-            in: documentURL
-        )
+    func createMarkup(in url: URL, kind: Annotation.Kind, selection: PDFMarkupSelection, contents: String, author: String, color: Annotation.Color, createdAt: Date) async throws {
+        try await perform([.createMarkup(kind: kind, selection: selection, contents: contents, author: author, color: color, createdAt: createdAt)], in: url)
     }
 
-    func createNote(
-        in documentURL: URL,
-        location: PDFPagePoint,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date
-    ) async throws {
-        try await perform(
-            [.createNote(
-                location: location,
-                contents: contents,
-                author: author,
-                color: color,
-                createdAt: createdAt
-            )],
-            in: documentURL
-        )
+    func createNote(in url: URL, location: PDFPagePoint, contents: String, author: String, color: Annotation.Color, createdAt: Date) async throws {
+        try await perform([.createNote(location: location, contents: contents, author: author, color: color, createdAt: createdAt)], in: url)
     }
 
-    func createCaret(
-        in documentURL: URL,
-        location: PDFPagePoint,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date
-    ) async throws {
-        try await perform(
-            [.createCaret(
-                location: location,
-                contents: contents,
-                author: author,
-                color: color,
-                createdAt: createdAt
-            )],
-            in: documentURL
-        )
+    func createCaret(in url: URL, location: PDFPagePoint, contents: String, author: String, color: Annotation.Color, createdAt: Date) async throws {
+        try await perform([.createCaret(location: location, contents: contents, author: author, color: color, createdAt: createdAt)], in: url)
     }
 
-    func update(
-        in documentURL: URL,
-        sourceID: String,
-        contents: String,
-        author: String,
-        color: Annotation.Color? = nil,
-        modifiedAt: Date
-    ) async throws {
-        try await perform(
-            [.update(
-                sourceID: sourceID,
-                contents: contents,
-                author: author,
-                color: color,
-                modifiedAt: modifiedAt
-            )],
-            in: documentURL
-        )
+    func update(in url: URL, sourceID: String, contents: String, author: String, color: Annotation.Color? = nil, modifiedAt: Date) async throws {
+        try await perform([.update(sourceID: sourceID, contents: contents, author: author, color: color, modifiedAt: modifiedAt)], in: url)
     }
 
-    func move(
-        in documentURL: URL,
-        sourceID: String,
-        rect: CGRect,
-        modifiedAt: Date
-    ) async throws {
-        try await perform(
-            [.move(sourceID: sourceID, rect: rect, modifiedAt: modifiedAt)],
-            in: documentURL
-        )
+    func move(in url: URL, sourceID: String, rect: CGRect, modifiedAt: Date) async throws {
+        try await perform([.move(sourceID: sourceID, rect: rect, modifiedAt: modifiedAt)], in: url)
     }
 
-    func delete(
-        in documentURL: URL,
-        sourceID: String
-    ) async throws {
-        try await perform([.delete(sourceID: sourceID)], in: documentURL)
+    func delete(in url: URL, sourceID: String) async throws {
+        try await perform([.delete(sourceID: sourceID)], in: url)
+    }
+}
+
+struct AnnotationStatusUpdate: Sendable {
+    let sourceID: String
+    let status: Annotation.Status
+}
+
+protocol AnnotationStatusUpdating: Sendable {
+    func updateStatuses(in documentURL: URL, updates: [AnnotationStatusUpdate]) async throws
+}
+
+extension AnnotationStatusUpdating {
+    func updateStatus(in documentURL: URL, sourceID: String, status: Annotation.Status) async throws {
+        try await updateStatuses(in: documentURL, updates: [AnnotationStatusUpdate(sourceID: sourceID, status: status)])
     }
 }

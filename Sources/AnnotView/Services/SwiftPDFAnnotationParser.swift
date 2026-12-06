@@ -1,8 +1,12 @@
 import CoreGraphics
+import Dispatch
 import Foundation
 
-/// Pure-Swift PDF annotation parser.
-/// Reads `/Annots` directly in PDF user space without intermediate coordinate transforms.
+protocol AnnotationParsing: Sendable {
+    func annotations(in documentURL: URL) async throws -> [Annotation]
+}
+
+/// Pure-Swift PDF annotation parser reading `/Annots` directly in PDF user space.
 struct SwiftPDFAnnotationParser: AnnotationParsing {
     private let storeCache: PDFDocumentStoreCache
 
@@ -11,328 +15,237 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
     }
 
     private struct RawAnnotation {
-        let sourceID: String?
-        let inReplyToSourceID: String?
-        let subtype: String
+        let sourceID, inReplyToSourceID: String?
+        let kind: Annotation.Kind?
         let bounds: CGRect
         let quadPoints: [CGPoint]
         let inkStrokes: [[CGPoint]]
         let strokeWidth: CGFloat
-        let contents: String?
-        let author: String?
-        let creationDate: Date?
-        let modificationDate: Date?
-        let color: [CGFloat]
-        let opacity: CGFloat
-        let stateModel: String?
-        let state: String?
+        let contents, author: String?
+        let date: Date?
+        let color: Annotation.Color
+        let stateModel, state: String?
     }
 
     func annotations(in documentURL: URL) async throws -> [Annotation] {
-        let store = try await storeCache.store(for: documentURL)
-        return parseAnnotations(in: store)
+        parseAnnotations(in: try await storeCache.store(for: documentURL))
     }
 
     func annotations(in data: Data) throws -> [Annotation] {
-        let store = try PDFDocumentStore(data: data)
-        return parseAnnotations(in: store)
+        parseAnnotations(in: try PDFDocumentStore(data: data))
     }
 
     func parseAnnotations(in store: PDFDocumentStore) -> [Annotation] {
-        store.pages().flatMap { page in
-            parsePage(page, store: store)
+        let pages = store.pages()
+        guard !pages.isEmpty else { return [] }
+        if pages.count < 32 {
+            return pages.flatMap { parsePage($0, store: store) }
         }
+        let workers = min(max(2, ProcessInfo.processInfo.activeProcessorCount), pages.count / 8)
+        let chunkSize = (pages.count + workers - 1) / workers
+        let chunkCount = (pages.count + chunkSize - 1) / chunkSize
+        final class Box: @unchecked Sendable { var chunks: [[Annotation]]; init(_ n: Int) { chunks = Array(repeating: [], count: n) } }
+        let box = Box(chunkCount)
+        DispatchQueue.concurrentPerform(iterations: chunkCount) { i in
+            let start = i * chunkSize, end = min(start + chunkSize, pages.count)
+            var local: [Annotation] = []
+            local.reserveCapacity((end - start) * 4)
+            for p in start..<end { local.append(contentsOf: parsePage(pages[p], store: store)) }
+            box.chunks[i] = local
+        }
+        var combined: [Annotation] = []
+        combined.reserveCapacity(box.chunks.reduce(0) { $0 + $1.count })
+        for c in box.chunks { combined.append(contentsOf: c) }
+        return combined
+    }
+
+    @inline(__always)
+    private func fastResolve(_ object: PDFObject?, store: PDFDocumentStore) -> PDFObject? {
+        guard case let .indirectRef(objNum, genNum) = object else { return object }
+        let direct = store.objectFastRead(number: objNum, generation: genNum)
+        if case .indirectRef = direct { return store.resolve(direct) }
+        return direct
     }
 
     private func parsePage(_ page: PDFPageRecord, store: PDFDocumentStore) -> [Annotation] {
-        guard let annotsArray = store.resolve(page.pageDict["Annots"])?.arrayValue else {
-            return []
-        }
+        guard let annotsEntry = page.pageDict["Annots"],
+              let annotsArray = fastResolve(annotsEntry, store: store)?.arrayValue,
+              !annotsArray.isEmpty else { return [] }
 
-        let rawAnnotations: [RawAnnotation] = annotsArray.compactMap { entry in
-            extractRawAnnotation(entry, store: store)
-        }
+        let raws = annotsArray.compactMap { extractRawAnnotation($0, store: store) }
+        guard !raws.isEmpty else { return [] }
 
-        let annotationsByID = Dictionary(
-            rawAnnotations.compactMap { annotation in
-                annotation.sourceID.map { ($0, annotation) }
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
-
-        // Carets that are the IRT parent of another annotation (Acrobat
-        // replacement edits) are merged into that annotation's presentation;
-        // skip the standalone duplicate.
-        let parentSourceIDs = Set(rawAnnotations.compactMap(\.inReplyToSourceID))
-
-        return rawAnnotations.compactMap { source -> Annotation? in
-            guard let kind = Self.mapKind(source.subtype) else { return nil }
-            if source.subtype.caseInsensitiveCompare("Caret") == .orderedSame,
-               let sourceID = source.sourceID,
-               parentSourceIDs.contains(sourceID) {
-                return nil
-            }
-
-            let acrobatChangeParent = source.inReplyToSourceID
-                .flatMap { annotationsByID[$0] }
-                .flatMap { $0.subtype.caseInsensitiveCompare("Caret") == .orderedSame ? $0 : nil }
-
-            if (kind == .highlight || kind == .underline || kind == .strikeout),
-               source.quadPoints.isEmpty,
-               source.bounds.width < 0.5 || source.bounds.height < 0.5
-                   || source.bounds.width > 10_000 || source.bounds.height > 10_000 {
-                return nil
-            }
-
-            return Annotation(
-                sourceID: source.sourceID,
-                // Acrobat models replacement edits as a Caret parent plus an IRT
-                // StrikeOut child. Present them as one user-facing change comment.
-                inReplyToSourceID: acrobatChangeParent == nil ? source.inReplyToSourceID : nil,
-                statusTargetSourceID: acrobatChangeParent?.sourceID ?? source.sourceID,
-                kind: kind,
-                pageIndex: page.pageIndex,
-                bounds: source.bounds,
-                quadPoints: source.quadPoints,
-                inkStrokes: source.inkStrokes,
-                strokeWidth: source.strokeWidth,
-                contents: source.contents?.nilIfEmpty ?? acrobatChangeParent?.contents?.nilIfEmpty,
-                author: source.author?.nilIfEmpty ?? acrobatChangeParent?.author?.nilIfEmpty,
-                createdDate: source.creationDate
-                    ?? acrobatChangeParent?.creationDate
-                    ?? source.modificationDate,
-                color: Self.mapColor(source.color, opacity: source.opacity, kind: kind),
-                status: Self.mapStatus(
-                    model: acrobatChangeParent?.stateModel ?? source.stateModel,
-                    state: acrobatChangeParent?.state ?? source.state
-                )
-            )
-        }
-    }
-
-    private func extractRawAnnotation(
-        _ entry: PDFObject,
-        store: PDFDocumentStore
-    ) -> RawAnnotation? {
-        let sourceID: String?
-        if case let .indirectRef(objNum, _) = entry, objNum > 0 {
-            sourceID = "\(objNum) 0 R"
-        } else {
-            sourceID = nil
-        }
-
-        guard let dict = store.resolve(entry)?.dictValue else {
-            return nil
-        }
-        guard let subtype = store.resolve(dict["Subtype"])?.nameValue else {
-            return nil
-        }
-
-        let inReplyToSourceID: String?
-        if case let .indirectRef(parentNum, _) = dict["IRT"], parentNum > 0 {
-            inReplyToSourceID = "\(parentNum) 0 R"
-        } else {
-            inReplyToSourceID = nil
-        }
-
-        let bounds = normalizedRect(from: store.resolve(dict["Rect"]))
-        let quadPoints = extractQuadPoints(from: store.resolve(dict["QuadPoints"]), store: store)
-        let inkStrokes = extractInkStrokes(from: store.resolve(dict["InkList"]), store: store)
-        let strokeWidth = extractStrokeWidth(from: dict, store: store)
-
-        let contents = store.resolve(dict["Contents"])?.textString
-        let author = store.resolve(dict["T"])?.textString
-
-        let creationDate = store.resolve(dict["CreationDate"])?.textString.flatMap(PDFDate.parse)
-        let modificationDate = store.resolve(dict["M"])?.textString.flatMap(PDFDate.parse)
-
-        let color: [CGFloat]
-        if let colorArray = store.resolve(dict["C"])?.arrayValue {
-            color = colorArray.compactMap { store.resolve($0)?.realValue }.map { CGFloat($0) }
-        } else {
-            color = []
-        }
-
-        let opacity: CGFloat
-        if let caValue = store.resolve(dict["CA"])?.realValue {
-            opacity = CGFloat(caValue)
-        } else {
-            opacity = 1.0
-        }
-
-        let stateModel = nameOrString(store.resolve(dict["StateModel"]))
-        let state = nameOrString(store.resolve(dict["State"]))
-
-        return RawAnnotation(
-            sourceID: sourceID,
-            inReplyToSourceID: inReplyToSourceID,
-            subtype: subtype,
-            bounds: bounds,
-            quadPoints: quadPoints,
-            inkStrokes: inkStrokes,
-            strokeWidth: strokeWidth,
-            contents: contents,
-            author: author,
-            creationDate: creationDate,
-            modificationDate: modificationDate,
-            color: color,
-            opacity: opacity,
-            stateModel: stateModel,
-            state: state
-        )
-    }
-
-    private func normalizedRect(from object: PDFObject?) -> CGRect {
-        guard let array = object?.arrayValue, array.count == 4,
-              let x0 = array[0].realValue,
-              let y0 = array[1].realValue,
-              let x1 = array[2].realValue,
-              let y1 = array[3].realValue else {
-            return .zero
-        }
-        let minX = min(x0, x1)
-        let minY = min(y0, y1)
-        let maxX = max(x0, x1)
-        let maxY = max(y0, y1)
-        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-    }
-
-    private func extractQuadPoints(
-        from object: PDFObject?,
-        store: PDFDocumentStore
-    ) -> [CGPoint] {
-        guard let array = object?.arrayValue, array.count >= 8 else {
-            return []
-        }
-        var points: [CGPoint] = []
-        points.reserveCapacity((array.count / 8) * 4)
-
-        var pendingX: Double?
-        var quadBuffer = (CGPoint.zero, CGPoint.zero, CGPoint.zero, CGPoint.zero)
-        var quadIdx = 0
-
-        for item in array {
-            guard let val = store.resolve(item)?.realValue else { continue }
-            if let x = pendingX {
-                let pt = CGPoint(x: x, y: val)
-                pendingX = nil
-                switch quadIdx {
-                case 0: quadBuffer.0 = pt; quadIdx = 1
-                case 1: quadBuffer.1 = pt; quadIdx = 2
-                case 2: quadBuffer.2 = pt; quadIdx = 3
-                default:
-                    quadBuffer.3 = pt
-                    points.append(quadBuffer.0)
-                    points.append(quadBuffer.1)
-                    points.append(quadBuffer.2)
-                    points.append(quadBuffer.3)
-                    quadIdx = 0
-                }
-            } else {
-                pendingX = val
+        let hasReplies = raws.contains { $0.inReplyToSourceID != nil }
+        var byID: [String: RawAnnotation] = [:]
+        var parentIDs: Set<String> = []
+        if hasReplies {
+            byID.reserveCapacity(raws.count)
+            for r in raws {
+                if let id = r.sourceID, byID[id] == nil { byID[id] = r }
+                if let pid = r.inReplyToSourceID { parentIDs.insert(pid) }
             }
         }
-        return points
-    }
 
-    private func extractInkStrokes(
-        from object: PDFObject?,
-        store: PDFDocumentStore
-    ) -> [[CGPoint]] {
-        guard let strokeArrays = object?.arrayValue, !strokeArrays.isEmpty else {
-            return []
-        }
-        var strokes: [[CGPoint]] = []
-        strokes.reserveCapacity(strokeArrays.count)
-        for strokeObj in strokeArrays {
-            guard let coords = store.resolve(strokeObj)?.arrayValue, coords.count >= 2 else {
+        var output: [Annotation] = []
+        output.reserveCapacity(raws.count)
+        for src in raws {
+            guard let kind = src.kind else { continue }
+            if hasReplies, kind == .caret, let id = src.sourceID, parentIDs.contains(id) { continue }
+            if (kind == .highlight || kind == .underline || kind == .strikeout), src.quadPoints.isEmpty,
+               src.bounds.width < 0.5 || src.bounds.height < 0.5 || src.bounds.width > 10_000 || src.bounds.height > 10_000 {
                 continue
             }
-            let numbers = coords.compactMap { store.resolve($0)?.realValue }
-            let pairCount = numbers.count / 2
-            guard pairCount > 0 else { continue }
-            var points: [CGPoint] = []
-            points.reserveCapacity(pairCount)
-            for idx in 0..<pairCount {
-                points.append(CGPoint(x: numbers[idx * 2], y: numbers[idx * 2 + 1]))
-            }
-            strokes.append(points)
+            let caretParent: RawAnnotation? = hasReplies
+                ? src.inReplyToSourceID.flatMap { byID[$0] }.flatMap { $0.kind == .caret ? $0 : nil }
+                : nil
+            output.append(Annotation(
+                sourceID: src.sourceID,
+                inReplyToSourceID: caretParent == nil ? src.inReplyToSourceID : nil,
+                statusTargetSourceID: caretParent?.sourceID ?? src.sourceID,
+                kind: kind,
+                pageIndex: page.pageIndex,
+                bounds: src.bounds,
+                quadPoints: src.quadPoints,
+                inkStrokes: src.inkStrokes,
+                strokeWidth: src.strokeWidth,
+                contents: src.contents?.nilIfEmpty ?? caretParent?.contents?.nilIfEmpty,
+                author: src.author?.nilIfEmpty ?? caretParent?.author?.nilIfEmpty,
+                createdDate: src.date ?? caretParent?.date,
+                color: src.color,
+                status: Self.mapStatus(model: caretParent?.stateModel ?? src.stateModel, state: caretParent?.state ?? src.state)
+            ))
         }
-        return strokes
+        return output
     }
 
-    private func extractStrokeWidth(
-        from dict: [String: PDFObject],
-        store: PDFDocumentStore
-    ) -> CGFloat {
-        if let bsDict = store.resolve(dict["BS"])?.dictValue,
-           let width = store.resolve(bsDict["W"])?.realValue,
-           width > 0 {
-            return CGFloat(width)
+    private func extractRawAnnotation(_ entry: PDFObject, store: PDFDocumentStore) -> RawAnnotation? {
+        let sourceID = entry.indirectRefValue.flatMap { $0.objNum > 0 ? "\($0.objNum) 0 R" : nil }
+        guard let dict = fastResolve(entry, store: store)?.dictValue,
+              let subtype = fastResolve(dict["Subtype"], store: store)?.nameValue else { return nil }
+        let kind = Self.mapKind(subtype)
+        let irtID = dict["IRT"]?.indirectRefValue.flatMap { $0.objNum > 0 ? "\($0.objNum) 0 R" : nil }
+        if kind == nil && irtID == nil { return nil }
+
+        let bounds = fastResolve(dict["Rect"], store: store)?.cgRectValue ?? .zero
+        let isMarkup = kind == .highlight || kind == .underline || kind == .strikeout
+        let quadPoints = isMarkup ? extractQuadPoints(from: fastResolve(dict["QuadPoints"], store: store), store: store) : []
+        let inkStrokes = kind == .ink ? extractInkStrokes(from: fastResolve(dict["InkList"], store: store), store: store) : []
+        let strokeWidth: CGFloat = kind == .ink ? extractStrokeWidth(from: dict, store: store) : 1.5
+
+        let contents = fastResolve(dict["Contents"], store: store)?.textString
+        let author = fastResolve(dict["T"], store: store)?.textString
+        let date = fastResolve(dict["CreationDate"], store: store)?.textString.flatMap(PDFDate.parse)
+            ?? fastResolve(dict["M"], store: store)?.textString.flatMap(PDFDate.parse)
+
+        let comps = (fastResolve(dict["C"], store: store)?.arrayValue ?? []).compactMap { resolveNumber($0, store: store).map { CGFloat($0) } }
+        let opacity = CGFloat(dict["CA"].flatMap { resolveNumber($0, store: store) } ?? 1.0)
+        let stateModel = dict["StateModel"].flatMap { nameOrString(fastResolve($0, store: store)) }
+        let state = dict["State"].flatMap { nameOrString(fastResolve($0, store: store)) }
+
+        return RawAnnotation(
+            sourceID: sourceID, inReplyToSourceID: irtID, kind: kind, bounds: bounds,
+            quadPoints: quadPoints, inkStrokes: inkStrokes, strokeWidth: strokeWidth,
+            contents: contents, author: author, date: date,
+            color: Self.mapColor(comps, opacity: opacity, kind: kind ?? .highlight),
+            stateModel: stateModel, state: state
+        )
+    }
+
+    @inline(__always)
+    private func resolveNumber(_ item: PDFObject, store: PDFDocumentStore) -> Double? {
+        item.realValue ?? fastResolve(item, store: store)?.realValue
+    }
+
+    private func extractPointPairs(from array: [PDFObject], store: PDFDocumentStore) -> [CGPoint] {
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(array.count / 2)
+        var pendingX: Double?
+        for item in array {
+            guard let v = resolveNumber(item, store: store) else { continue }
+            if let x = pendingX { pts.append(CGPoint(x: x, y: v)); pendingX = nil } else { pendingX = v }
         }
-        if let borderArray = store.resolve(dict["Border"])?.arrayValue,
-           borderArray.count >= 3,
-           let width = store.resolve(borderArray[2])?.realValue,
-           width > 0 {
-            return CGFloat(width)
+        return pts
+    }
+
+    private func extractQuadPoints(from object: PDFObject?, store: PDFDocumentStore) -> [CGPoint] {
+        guard let arr = object?.arrayValue, arr.count >= 8 else { return [] }
+        var pts = extractPointPairs(from: arr, store: store)
+        pts.removeLast(pts.count % 4)
+        return pts
+    }
+
+    private func extractInkStrokes(from object: PDFObject?, store: PDFDocumentStore) -> [[CGPoint]] {
+        guard let strokeArrays = object?.arrayValue, !strokeArrays.isEmpty else { return [] }
+        return strokeArrays.compactMap { strokeObj in
+            guard let coords = fastResolve(strokeObj, store: store)?.arrayValue, coords.count >= 2 else { return nil }
+            let pts = extractPointPairs(from: coords, store: store)
+            return pts.isEmpty ? nil : pts
+        }
+    }
+
+    private func extractStrokeWidth(from dict: [String: PDFObject], store: PDFDocumentStore) -> CGFloat {
+        if let w = fastResolve(dict["BS"], store: store)?.dictValue?["W"].flatMap({ fastResolve($0, store: store)?.realValue }), w > 0 {
+            return CGFloat(w)
+        }
+        if let border = fastResolve(dict["Border"], store: store)?.arrayValue, border.count >= 3,
+           let w = fastResolve(border[2], store: store)?.realValue, w > 0 {
+            return CGFloat(w)
         }
         return 1.5
     }
 
-    private func nameOrString(_ object: PDFObject?) -> String? {
-        guard let object else { return nil }
-        if let name = object.nameValue {
-            return name
-        }
-        return object.textString
-    }
+    private func nameOrString(_ obj: PDFObject?) -> String? { obj?.nameValue ?? obj?.textString }
 
     private static func mapStatus(model: String?, state: String?) -> Annotation.Status {
-        let value = state?.lowercased()
-        return switch (model?.lowercased(), value) {
-        case ("marked", "marked"): .marked
-        case ("marked", "unmarked"): .unmarked
-        case (_, "accepted"): .accepted
-        case (_, "rejected"): .rejected
-        case (_, "cancelled"): .cancelled
-        case (_, "completed"): .completed
-        default: .none
+        guard let state else { return .none }
+        switch state {
+        case "Accepted": return .accepted
+        case "Rejected": return .rejected
+        case "Cancelled": return .cancelled
+        case "Completed": return .completed
+        case "Marked": return (model == "Marked" || model?.lowercased() == "marked") ? .marked : .none
+        case "Unmarked": return (model == "Marked" || model?.lowercased() == "marked") ? .unmarked : .none
+        default:
+            return switch (model?.lowercased(), state.lowercased()) {
+            case ("marked", "marked"): .marked
+            case ("marked", "unmarked"): .unmarked
+            case (_, "accepted"): .accepted
+            case (_, "rejected"): .rejected
+            case (_, "cancelled"): .cancelled
+            case (_, "completed"): .completed
+            default: .none
+            }
         }
     }
 
     private static func mapKind(_ value: String) -> Annotation.Kind? {
-        switch value.lowercased() {
-        case "highlight": .highlight
-        case "underline": .underline
-        case "strikeout": .strikeout
-        case "text": .note
-        case "ink": .ink
-        case "caret": .caret
-        default: nil
+        switch value {
+        case "Highlight": .highlight
+        case "Underline": .underline
+        case "StrikeOut": .strikeout
+        case "Text": .note
+        case "Ink": .ink
+        case "Caret": .caret
+        default:
+            switch value.lowercased() {
+            case "highlight": .highlight
+            case "underline": .underline
+            case "strikeout": .strikeout
+            case "text": .note
+            case "ink": .ink
+            case "caret": .caret
+            default: nil
+            }
         }
     }
 
-    private static func mapColor(
-        _ components: [CGFloat],
-        opacity: CGFloat,
-        kind: Annotation.Kind
-    ) -> Annotation.Color {
-        let alpha = max(0, min(1, opacity))
-        switch components.count {
-        case 1:
-            return .init(red: components[0], green: components[0], blue: components[0], alpha: alpha)
-        case 3:
-            return .init(red: components[0], green: components[1], blue: components[2], alpha: alpha)
-        case 4:
-            let c = components[0], m = components[1], y = components[2], k = components[3]
-            return .init(
-                red: 1 - min(1, c + k),
-                green: 1 - min(1, m + k),
-                blue: 1 - min(1, y + k),
-                alpha: alpha
-            )
-        default:
-            return kind == .strikeout ? .red : .yellow
+    private static func mapColor(_ c: [CGFloat], opacity: CGFloat, kind: Annotation.Kind) -> Annotation.Color {
+        let a = max(0, min(1, opacity))
+        switch c.count {
+        case 1: return .init(red: c[0], green: c[0], blue: c[0], alpha: a)
+        case 3: return .init(red: c[0], green: c[1], blue: c[2], alpha: a)
+        case 4: return .init(red: 1 - min(1, c[0] + c[3]), green: 1 - min(1, c[1] + c[3]), blue: 1 - min(1, c[2] + c[3]), alpha: a)
+        default: return kind == .strikeout ? .red : .yellow
         }
     }
 }

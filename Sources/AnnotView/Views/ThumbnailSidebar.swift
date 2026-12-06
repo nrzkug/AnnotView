@@ -2,239 +2,199 @@ import PDFKit
 import SwiftUI
 
 struct ThumbnailSidebar: View {
-    private enum Mode: String, CaseIterable {
-        case thumbnails = "Pages"
-        case outline = "Outline"
-    }
+    private enum Mode: String, CaseIterable { case thumbnails = "Pages", outline = "Outline" }
 
     @Environment(PDFDocumentManager.self) private var documentManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mode: Mode = .thumbnails
     @State private var sidebarWidth: CGFloat = 220
+    @State private var cachedAspectRatio: CGFloat = 0.77
     @State private var pageSelectionTapTracker = ThumbnailSelectionTapTracker()
+    @State private var deferredScrollTask: Task<Void, Never>?
 
-    private var hasOutline: Bool {
-        !documentManager.outlineItems.isEmpty
+    private var hasOutline: Bool { !documentManager.outlineItems.isEmpty }
+
+    private func computeAspectRatio(for document: PDFDocument) -> CGFloat {
+        guard let page = document.page(at: 0) else { return 0.77 }
+        let b = page.bounds(for: .cropBox)
+        let (w, h) = page.rotation % 180 != 0 ? (b.height, b.width) : (b.width, b.height)
+        return (w > 0 && h > 0) ? min(max(w / h, 0.55), 1.6) : 0.77
     }
 
-    private func thumbnailMediaHeight(for document: PDFDocument, pageIndex: Int) -> CGFloat {
-        // Reserve sidebar list insets + row padding so thumbnails scale smoothly
-        // with the left sidebar width (180–360pt) while keeping placeholder and
-        // loaded image at the exact same height.
-        let availableWidth = max(112, sidebarWidth - 48)
-        let aspectRatio: CGFloat
-        if let page = document.page(at: pageIndex) {
-            let bounds = page.bounds(for: .cropBox)
-            let isQuarterTurn = page.rotation % 180 != 0
-            let w = isQuarterTurn ? bounds.height : bounds.width
-            let h = isQuarterTurn ? bounds.width : bounds.height
-            aspectRatio = (w > 0 && h > 0) ? min(max(w / h, 0.55), 1.6) : 0.77
-        } else {
-            aspectRatio = 0.77
-        }
-        return min(340, max(108, (availableWidth / aspectRatio).rounded()))
+    private var thumbnailMediaHeight: CGFloat {
+        min(340, max(108, (max(112, sidebarWidth - 48) / cachedAspectRatio).rounded()))
     }
+
+    private func cancelDeferredScroll() { deferredScrollTask?.cancel(); deferredScrollTask = nil }
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker(
-                "Sidebar",
-                selection: $mode.animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion))
-            ) {
-                ForEach(Mode.allCases, id: \.self) { option in
-                    Text(option.rawValue)
-                        .tag(option)
-                        .disabled(option == .outline && !hasOutline)
+            Picker("Sidebar", selection: $mode.animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion))) {
+                ForEach(Mode.allCases, id: \.self) { opt in
+                    Text(opt.rawValue).tag(opt).disabled(opt == .outline && !hasOutline)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            // Keep the intrinsic-width control centered as the sidebar resizes.
+            .pickerStyle(.segmented).labelsHidden().controlSize(.small)
             .fixedSize(horizontal: true, vertical: false)
-            .frame(maxWidth: .infinity)
-            .frame(height: 40)
-            // Keep both segments in place when the document has no outline.
-            .padding(.horizontal, 10)
-            .onChange(of: hasOutline) { _, hasOutline in
-                if !hasOutline {
-                    ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) {
-                        mode = .thumbnails
-                    }
-                }
+            .frame(maxWidth: .infinity).frame(height: 40).padding(.horizontal, 10)
+            .onChange(of: hasOutline) { _, has in
+                if !has { ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) { mode = .thumbnails } }
             }
 
             Divider()
 
             ZStack {
                 if let document = documentManager.document, mode == .thumbnails {
-                    let pendingByPage = documentManager.pendingCountByPage
+                    let pending = documentManager.pendingCountByPage, mediaH = thumbnailMediaHeight
                     ScrollViewReader { proxy in
-                        List(
-                            selection: Binding(
-                                get: { documentManager.selectedPageIndex },
-                                set: { pageIndex in
-                                    if pageIndex != documentManager.selectedPageIndex {
-                                        pageSelectionTapTracker.recordSelectionChange(pageIndex: pageIndex)
+                        List(selection: Binding(
+                            get: { documentManager.selectedPageIndex },
+                            set: { idx in
+                                if idx != documentManager.selectedPageIndex { pageSelectionTapTracker.recordSelectionChange(pageIndex: idx) }
+                                documentManager.navigateToPage(idx)
+                            }
+                        )) {
+                            ForEach(0..<document.pageCount, id: \.self) { idx in
+                                PageThumbnailItem(pageIndex: idx, pendingCount: pending[idx] ?? 0, mediaHeight: mediaH)
+                                    .id(idx)
+                                    .onTapGesture {
+                                        if documentManager.selectedPageIndex == idx, !pageSelectionTapTracker.consumeSuppressedTap(for: idx) {
+                                            documentManager.navigateToPage(idx)
+                                        }
                                     }
-                                    documentManager.navigateToPage(pageIndex)
-                                }
-                            )
-                        ) {
-                            ForEach(0..<document.pageCount, id: \.self) { pageIndex in
-                                PageThumbnailItem(
-                                    pageIndex: pageIndex,
-                                    pendingCount: pendingByPage[pageIndex] ?? 0,
-                                    mediaHeight: thumbnailMediaHeight(for: document, pageIndex: pageIndex)
-                                )
-                                .id(pageIndex)
-                                .onTapGesture {
-                                    if documentManager.selectedPageIndex == pageIndex,
-                                       !pageSelectionTapTracker.consumeSuppressedTap(for: pageIndex) {
-                                        documentManager.navigateToPage(pageIndex)
-                                    }
-                                }
                             }
                         }
                         .onAppear {
+                            cachedAspectRatio = computeAspectRatio(for: document)
                             proxy.scrollTo(documentManager.selectedPageIndex, anchor: .center)
                         }
-                        .onChange(of: documentManager.selectedPageIndex) { _, pageIndex in
-                            ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
-                                proxy.scrollTo(pageIndex, anchor: .center)
+                        .onChange(of: documentManager.documentURL) { _, _ in
+                            cancelDeferredScroll(); cachedAspectRatio = computeAspectRatio(for: document)
+                        }
+                        .onChange(of: documentManager.selectedPageIndex) { oldIdx, idx in
+                            cancelDeferredScroll()
+                            if abs(idx - oldIdx) > 3 {
+                                if reduceMotion { proxy.scrollTo(idx, anchor: .center) }
+                                else {
+                                    deferredScrollTask = Task { @MainActor in
+                                        try? await Task.sleep(for: .milliseconds(260))
+                                        if !Task.isCancelled { proxy.scrollTo(idx, anchor: .center) }
+                                    }
+                                }
+                            } else {
+                                ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion)) {
+                                    proxy.scrollTo(idx, anchor: .center)
+                                }
                             }
                         }
+                        .onDisappear { cancelDeferredScroll() }
                     }
                     .transition(.opacity)
                 } else if documentManager.document != nil, hasOutline {
                     List(documentManager.outlineItems, children: \.childItems) { item in
-                        Button {
-                            if let pageIndex = item.pageIndex {
-                                documentManager.navigateToPage(pageIndex)
-                            }
-                        } label: {
-                            Text(item.title)
-                                .lineLimit(2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(item.pageIndex == nil)
+                        OutlineRowItem(item: item) { if let idx = item.pageIndex { documentManager.navigateToPage(idx) } }
                     }
                     .transition(.opacity)
                 } else if documentManager.document != nil {
-                    ContentUnavailableView("No Outline", systemImage: "list.bullet.indent")
-                        .transition(.opacity)
+                    ContentUnavailableView("No Outline", systemImage: "list.bullet.indent").transition(.opacity)
                 } else {
-                    ContentUnavailableView("No Document", systemImage: "doc", description: Text("Open a PDF to view pages or outline"))
-                        .transition(.opacity)
+                    ContentUnavailableView("No Document", systemImage: "doc", description: Text("Open a PDF to view pages or outline")).transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(
-                ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
-                value: mode
-            )
-            .animation(
-                ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
-                value: documentManager.document != nil
-            )
+            .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: mode)
+            .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: documentManager.document != nil)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .listStyle(.sidebar)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width.rounded()
-        } action: { newWidth in
-            guard newWidth > 0, abs(sidebarWidth - newWidth) >= 2 else { return }
-            sidebarWidth = newWidth
+        .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { w in
+            if w >= 180, abs(sidebarWidth - w) >= 6 { sidebarWidth = w }
         }
     }
 }
 
+private struct OutlineRowItem: View {
+    let item: DocumentOutlineItem
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(item.title)
+                .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isHovering && item.pageIndex != nil ? Color.primary.opacity(colorScheme == .dark ? 0.075 : 0.055) : .clear))
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
+        .buttonStyle(PressSinkButtonStyle())
+        .disabled(item.pageIndex == nil)
+        .onAnimatedHover($isHovering, reduceMotion: reduceMotion)
+    }
+}
+
 private struct PageThumbnailItem: View {
-    let pageIndex: Int
-    let pendingCount: Int
+    let pageIndex, pendingCount: Int
     let mediaHeight: CGFloat
     @Environment(PDFDocumentManager.self) private var documentManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var thumbnail: NSImage?
+    @State private var isHovering = false
 
-    private static let renderScale: CGFloat = 0.75
+    private var renderScale: CGFloat { mediaHeight > 240 ? 0.45 : 0.32 }
 
     var body: some View {
-        let resolvedImage = thumbnail ?? documentManager.cachedThumbnail(for: pageIndex, scale: Self.renderScale)
+        let scale = renderScale
+        let image = thumbnail ?? documentManager.cachedThumbnail(for: pageIndex, scale: scale)
         VStack(spacing: 6) {
             ZStack {
-                if let image = resolvedImage {
+                if let image {
                     Image(nsImage: image)
-                        .interpolation(.high)
-                        .resizable()
-                        .scaledToFit()
-                        .shadow(radius: 1, y: 1)
+                        .resizable().scaledToFit()
+                        .background(Color.white.shadow(color: .black.opacity(isHovering ? 0.22 : 0.14), radius: isHovering ? 3 : 1, y: isHovering ? 1.5 : 1))
+                        .scaleEffect(isHovering && !reduceMotion ? 1.015 : 1)
                         .transition(.opacity)
                 } else {
                     RoundedRectangle(cornerRadius: 3)
                         .fill(Color(nsColor: .separatorColor).opacity(0.15))
                         .aspectRatio(0.77, contentMode: .fit)
-                        .overlay {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
+                        .overlay { ProgressView().controlSize(.mini) }
                         .transition(.opacity)
                 }
             }
-            .frame(height: mediaHeight)
-            .frame(maxWidth: .infinity)
-            .animation(
-                ReaderMotion.glide(ReaderMotion.fadeOut, reduceMotion: reduceMotion),
-                value: resolvedImage != nil
-            )
+            .frame(height: mediaHeight).frame(maxWidth: .infinity)
+            .animation(ReaderMotion.glide(ReaderMotion.fadeOut, reduceMotion: reduceMotion), value: image != nil)
+
             HStack(spacing: 5) {
-                Text("Page \(pageIndex + 1)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("Page \(pageIndex + 1)").font(.caption).foregroundStyle(.secondary)
                 if pendingCount > 0 {
                     Text("\(pendingCount)")
-                        .font(.system(size: 10, weight: .semibold))
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .frame(minWidth: 16)
-                        .frame(height: 15)
+                        .font(.system(size: 10, weight: .semibold)).monospacedDigit().contentTransition(.numericText())
+                        .foregroundStyle(.white).padding(.horizontal, 5).frame(minWidth: 16).frame(height: 15)
                         .background(Color.orange, in: Capsule())
                         .accessibilityLabel("\(pendingCount) pending annotations")
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .scale(scale: 0.85).combined(with: .opacity)
-                        )
+                        .transition(ReaderMotion.transition(reduceMotion: reduceMotion, scale: 0.85))
                 }
             }
-            .animation(
-                ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
-                value: pendingCount
-            )
+            .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: pendingCount)
         }
-        .padding(.vertical, 6)
-        .tag(pageIndex)
-        .task(id: "\(pageIndex)-\(documentManager.thumbnailRevision(for: pageIndex))") {
-            thumbnail = await documentManager.renderPageAsync(pageIndex: pageIndex, scale: Self.renderScale)
+        .padding(.vertical, 6).tag(pageIndex)
+        .onAnimatedHover($isHovering, reduceMotion: reduceMotion)
+        .task(id: "\(pageIndex)-\(documentManager.thumbnailRevision(for: pageIndex))-\(Int((scale * 100).rounded()))") {
+            thumbnail = await documentManager.renderPageAsync(pageIndex: pageIndex, scale: scale)
         }
+        .onDisappear { thumbnail = nil }
     }
 }
 
-/// Prevents the `mouseUp` tap gesture from re-navigating when `List(selection:)`
-/// already handled the click on `mouseDown` and triggered navigation.
 @MainActor
 final class ThumbnailSelectionTapTracker {
     private var suppressedPageIndex: Int?
     private var recordedAt: ContinuousClock.Instant?
 
-    func recordSelectionChange(pageIndex: Int) {
-        suppressedPageIndex = pageIndex
-        recordedAt = ContinuousClock.now
-    }
-
+    func recordSelectionChange(pageIndex: Int) { suppressedPageIndex = pageIndex; recordedAt = .now }
     func consumeSuppressedTap(for pageIndex: Int) -> Bool {
         guard suppressedPageIndex == pageIndex else { return false }
         suppressedPageIndex = nil

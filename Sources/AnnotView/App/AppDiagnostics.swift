@@ -1,49 +1,35 @@
 import AppKit
 
 enum AppDiagnostics {
-    /// Deliberately excludes file names, paths, comment text, and raw errors,
-    /// which can contain private document content.
     @MainActor
-    static func copy(
-        documentManager: PDFDocumentManager,
-        appearance: AppAppearance,
-        updater: AppUpdater
-    ) {
-        let bundle = Bundle.main
-        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"
-        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unversioned"
-        let currentPageDescription: String = if documentManager.document != nil,
-            (0..<documentManager.pageCount).contains(documentManager.selectedPageIndex) {
-            String(documentManager.selectedPageIndex + 1)
-        } else {
-            "None"
-        }
+    static func copy(documentManager dm: PDFDocumentManager, appearance: AppAppearance, updater: AppUpdater) {
+        let b = Bundle.main
+        let version = b.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"
+        let build = b.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unversioned"
+        let page = (dm.document != nil && (0..<dm.pageCount).contains(dm.selectedPageIndex)) ? "\(dm.selectedPageIndex + 1)" : "None"
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        let arch = "Unknown"
+        #endif
         let report = """
         AnnotView \(version) (\(build))
         macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
-        Architecture: \(architecture)
+        Architecture: \(arch)
         Appearance: \(appearance.label)
         Updates: \(updater.diagnosticStatus)
-        Document open: \(documentManager.document != nil)
-        Pages: \(documentManager.pageCount)
-        Current page: \(currentPageDescription)
-        Annotations loaded: \(documentManager.annotations.count)
-        Loading annotations: \(documentManager.isLoadingAnnotations)
-        Saving annotations: \(documentManager.isSavingAnnotation)
-        Updating review states: \(documentManager.updatingAnnotationIDs.count)
-        Error currently present: \(documentManager.errorMessage != nil)
+        Document open: \(dm.document != nil)
+        Pages: \(dm.pageCount)
+        Current page: \(page)
+        Annotations loaded: \(dm.annotations.count)
+        Loading annotations: \(dm.isLoadingAnnotations)
+        Saving annotations: \(dm.isSavingAnnotation)
+        Updating review states: \(dm.updatingAnnotationIDs.count)
+        Error currently present: \(dm.errorMessage != nil)
         """
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
-    }
-
-    private static var architecture: String {
-        #if arch(arm64)
-        "arm64"
-        #elseif arch(x86_64)
-        "x86_64"
-        #else
-        "Unknown"
-        #endif
     }
 }

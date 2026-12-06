@@ -1,8 +1,10 @@
 import CoreGraphics
 import Foundation
 
-/// Pure-Swift PDF annotation writer using append-only PDF incremental updates.
-actor SwiftPDFAnnotationWriter: AnnotationWriting {
+typealias SwiftPDFAnnotationStatusWriter = SwiftPDFAnnotationWriter
+
+/// Pure-Swift PDF annotation & review-status writer using append-only PDF incremental updates.
+actor SwiftPDFAnnotationWriter: AnnotationWriting, AnnotationStatusUpdating {
     private let storeCache: PDFDocumentStoreCache
 
     init(storeCache: PDFDocumentStoreCache = .shared) {
@@ -10,536 +12,220 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting {
     }
 
     enum WriterError: LocalizedError {
-        case unsupportedKind
-        case emptySelection
-        case pageIndexOutOfRange(Int)
-        case annotationNotFound(String)
+        case unsupportedKind, emptySelection, pageIndexOutOfRange(Int), annotationNotFound(String)
 
         var errorDescription: String? {
             switch self {
-            case .unsupportedKind:
-                "This annotation type cannot be written."
-            case .emptySelection:
-                "Select some text before adding text markup."
-            case .pageIndexOutOfRange(let pageIndex):
-                "Page index \(pageIndex) is out of range."
-            case .annotationNotFound(let sourceID):
-                "Annotation object \(sourceID) was not found."
+            case .unsupportedKind: "This annotation type cannot be written."
+            case .emptySelection: "Select some text before adding text markup."
+            case .pageIndexOutOfRange(let i): "Page index \(i) is out of range."
+            case .annotationNotFound(let id): "Annotation object \(id) was not found."
             }
         }
+    }
+
+    private struct Session {
+        let writer: PDFIncrementalWriter
+        let pages: [PDFPageRecord]
+        var lazyIndex: [Int: (page: PDFPageRecord, genNum: Int)]?
+        var deleted: Set<Int> = []
     }
 
     func perform(_ mutations: [AnnotationMutation], in documentURL: URL) async throws {
         guard !mutations.isEmpty else { return }
+        let store = try await storeCache.store(for: documentURL)
+        var session = Session(writer: PDFIncrementalWriter(store: store), pages: store.pages())
+        for mutation in mutations { try apply(mutation, session: &session) }
+        try await commit(session.writer, store: store, to: documentURL)
+    }
 
+    func updateStatuses(in documentURL: URL, updates: [AnnotationStatusUpdate]) async throws {
+        guard !updates.isEmpty else { return }
         let store = try await storeCache.store(for: documentURL)
         let writer = PDFIncrementalWriter(store: store)
-        let pages = store.pages()
-        var lazyAnnotIndex: [Int: (page: PDFPageRecord, genNum: Int)]?
-        var deletedObjNums: Set<Int> = []
-
-        for mutation in mutations {
-            try apply(
-                mutation,
-                pages: pages,
-                lazyAnnotIndex: &lazyAnnotIndex,
-                deletedObjNums: &deletedObjNums,
-                writer: writer
-            )
+        for update in updates {
+            guard let objNum = Self.parseObjectNumber(from: update.sourceID),
+                  let found = writer.findAnnotationDirect(objNum: objNum) else {
+                throw WriterError.annotationNotFound(update.sourceID)
+            }
+            var dict = found.dict
+            dict["StateModel"] = .name(update.status.stateModel)
+            dict["State"] = .name(update.status.pdfStateName)
+            writer.setObject(.dict(dict), number: found.objNum, generation: found.genNum)
         }
+        try await commit(writer, store: store, to: documentURL)
+    }
 
-        let suffix = try writer.saveIncrementally(to: documentURL)
-        if !suffix.isEmpty {
-            await storeCache.update(appending: suffix, to: store, for: documentURL)
-        }
+    private func commit(_ writer: PDFIncrementalWriter, store: PDFDocumentStore, to url: URL) async throws {
+        let suffix = try writer.saveIncrementally(to: url)
+        if !suffix.isEmpty { await storeCache.update(appending: suffix, to: store, for: url) }
     }
 
     // MARK: - Mutation Application
 
-    private func apply(
-        _ mutation: AnnotationMutation,
-        pages: [PDFPageRecord],
-        lazyAnnotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)]?,
-        deletedObjNums: inout Set<Int>,
-        writer: PDFIncrementalWriter
-    ) throws {
+    private func apply(_ mutation: AnnotationMutation, session s: inout Session) throws {
         switch mutation {
         case let .createMarkup(kind, selection, contents, author, color, createdAt):
-            try applyCreateMarkup(
-                kind: kind,
-                selection: selection,
-                contents: contents,
-                author: author,
-                color: color,
-                createdAt: createdAt,
-                pages: pages,
-                lazyAnnotIndex: &lazyAnnotIndex,
-                writer: writer
-            )
-        case let .createNote(location, contents, author, color, createdAt):
-            try applyCreateNote(
-                location: location,
-                contents: contents,
-                author: author,
-                color: color,
-                createdAt: createdAt,
-                pages: pages,
-                lazyAnnotIndex: &lazyAnnotIndex,
-                writer: writer
-            )
-        case let .createCaret(location, contents, author, color, createdAt):
-            try applyCreateCaret(
-                location: location,
-                contents: contents,
-                author: author,
-                color: color,
-                createdAt: createdAt,
-                pages: pages,
-                lazyAnnotIndex: &lazyAnnotIndex,
-                writer: writer
-            )
-        case let .update(sourceID, contents, author, color, modifiedAt):
-            try applyUpdate(
-                sourceID: sourceID,
-                contents: contents,
-                author: author,
-                color: color,
-                modifiedAt: modifiedAt,
-                lazyAnnotIndex: lazyAnnotIndex,
-                deletedObjNums: deletedObjNums,
-                writer: writer
-            )
-        case let .move(sourceID, rect, modifiedAt):
-            try applyMove(
-                sourceID: sourceID,
-                rect: rect,
-                modifiedAt: modifiedAt,
-                lazyAnnotIndex: lazyAnnotIndex,
-                deletedObjNums: deletedObjNums,
-                writer: writer
-            )
-        case let .delete(sourceID):
-            try applyDelete(
-                sourceID: sourceID,
-                pages: pages,
-                lazyAnnotIndex: &lazyAnnotIndex,
-                deletedObjNums: &deletedObjNums,
-                writer: writer
-            )
-        }
-    }
-
-    private func applyCreateMarkup(
-        kind: Annotation.Kind,
-        selection: PDFMarkupSelection,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date,
-        pages: [PDFPageRecord],
-        lazyAnnotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)]?,
-        writer: PDFIncrementalWriter
-    ) throws {
-        guard !selection.isEmpty else {
-            throw WriterError.emptySelection
-        }
-        let subtype: String
-        let subject: String
-        switch kind {
-        case .highlight:
-            subtype = "Highlight"
-            subject = "Highlight"
-        case .underline:
-            subtype = "Underline"
-            subject = "Underline"
-        case .strikeout:
-            subtype = "StrikeOut"
-            subject = "Strikethrough"
-        case .note, .ink, .caret:
-            throw WriterError.unsupportedKind
-        }
-
-        let nonEmptyPages = selection.pages.filter { !$0.quads.isEmpty }
-        let baseName = UUID().uuidString.uppercased()
-        let dateStr = PDFDate.format(createdAt)
-        let opacity = color.alpha > 0 ? Double(color.alpha) : 1.0
-        let apColor = PDFAppearanceGenerator.Color(
-            red: Double(color.red),
-            green: Double(color.green),
-            blue: Double(color.blue),
-            opacity: opacity
-        )
-        let normAuthor = normalized(author)
-        let normContents = normalized(contents)
-
-        for pageSelection in nonEmptyPages {
-            guard pageSelection.pageIndex >= 0, pageSelection.pageIndex < pages.count else {
-                throw WriterError.pageIndexOutOfRange(pageSelection.pageIndex)
+            guard !selection.isEmpty else { throw WriterError.emptySelection }
+            let (subtype, subject): (String, String) = switch kind {
+            case .highlight: ("Highlight", "Highlight")
+            case .underline: ("Underline", "Underline")
+            case .strikeout: ("StrikeOut", "Strikethrough")
+            case .note, .ink, .caret: throw WriterError.unsupportedKind
             }
-            let page = pages[pageSelection.pageIndex]
-            let rect = PDFAppearanceGenerator.boundingRect(for: pageSelection.quads)
-            let quadPoints: [PDFObject] = pageSelection.quads.flatMap { quad in
-                quad.points.flatMap { [.real(Double($0.x)), .real(Double($0.y))] }
-            }
-
-            let nm = nonEmptyPages.count > 1
-                ? "\(baseName)-\(pageSelection.pageIndex)"
-                : baseName
-
-            var annotDict: [String: PDFObject] = [
-                "Type": .name("Annot"),
-                "Subtype": .name(subtype),
-                "Rect": rectArray(rect),
-                "QuadPoints": .array(quadPoints),
-                "P": .indirectRef(objNum: page.pageObjNum, genNum: page.pageGenNum),
-                "F": .int(4),
-                "Subj": .string(PDFTextString.encode(subject)),
-                "NM": .string(PDFTextString.encode(nm)),
-                "T": .string(PDFTextString.encode(normAuthor)),
-                "Contents": .string(PDFTextString.encode(normContents)),
-                "C": colorArray(color),
-                "CA": .real(opacity),
-                "CreationDate": .string(PDFTextString.encode(dateStr)),
-                "M": .string(PDFTextString.encode(dateStr)),
-            ]
-
-            if let apStream = PDFAppearanceGenerator.markupStream(
-                subtype: subtype,
-                quads: pageSelection.quads,
-                rect: rect,
-                color: apColor
-            ) {
-                let apRef = writer.allocateObject(apStream)
-                annotDict["AP"] = .dict(["N": .indirectRef(objNum: apRef.objNum, genNum: apRef.genNum)])
-            }
-
-            let annotRef = writer.allocateObject(.dict(annotDict))
-            writer.appendAnnot(annotRef, to: page)
-            if lazyAnnotIndex != nil {
-                lazyAnnotIndex?[annotRef.objNum] = (page: page, genNum: annotRef.genNum)
-            }
-        }
-    }
-
-    private func applyCreateNote(
-        location: PDFPagePoint,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date,
-        pages: [PDFPageRecord],
-        lazyAnnotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)]?,
-        writer: PDFIncrementalWriter
-    ) throws {
-        guard location.pageIndex >= 0, location.pageIndex < pages.count else {
-            throw WriterError.pageIndexOutOfRange(location.pageIndex)
-        }
-        let page = pages[location.pageIndex]
-        let rect = CGRect(
-            x: location.point.x - 10,
-            y: location.point.y - 10,
-            width: 20,
-            height: 20
-        )
-        let dateStr = PDFDate.format(createdAt)
-        let opacity = color.alpha > 0 ? Double(color.alpha) : 1.0
-        let apColor = PDFAppearanceGenerator.Color(
-            red: Double(color.red),
-            green: Double(color.green),
-            blue: Double(color.blue),
-            opacity: opacity
-        )
-        let apRef = writer.allocateObject(PDFAppearanceGenerator.noteStream(color: apColor))
-
-        let annotDict: [String: PDFObject] = [
-            "Type": .name("Annot"),
-            "Subtype": .name("Text"),
-            "Rect": rectArray(rect),
-            "P": .indirectRef(objNum: page.pageObjNum, genNum: page.pageGenNum),
-            "F": .int(28),
-            "Name": .name("Comment"),
-            "Subj": .string(PDFTextString.encode("Sticky Note")),
-            "Open": .bool(false),
-            "NM": .string(PDFTextString.encode(UUID().uuidString.uppercased())),
-            "T": .string(PDFTextString.encode(normalized(author))),
-            "Contents": .string(PDFTextString.encode(normalized(contents))),
-            "C": colorArray(color),
-            "CA": .real(opacity),
-            "CreationDate": .string(PDFTextString.encode(dateStr)),
-            "M": .string(PDFTextString.encode(dateStr)),
-            "AP": .dict(["N": .indirectRef(objNum: apRef.objNum, genNum: apRef.genNum)]),
-        ]
-
-        let annotRef = writer.allocateObject(.dict(annotDict))
-        writer.appendAnnot(annotRef, to: page)
-        if lazyAnnotIndex != nil {
-            lazyAnnotIndex?[annotRef.objNum] = (page: page, genNum: annotRef.genNum)
-        }
-    }
-
-    private func applyCreateCaret(
-        location: PDFPagePoint,
-        contents: String,
-        author: String,
-        color: Annotation.Color,
-        createdAt: Date,
-        pages: [PDFPageRecord],
-        lazyAnnotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)]?,
-        writer: PDFIncrementalWriter
-    ) throws {
-        guard location.pageIndex >= 0, location.pageIndex < pages.count else {
-            throw WriterError.pageIndexOutOfRange(location.pageIndex)
-        }
-        let page = pages[location.pageIndex]
-        let rect = CGRect(
-            x: location.point.x - 4.4235,
-            y: location.point.y - 3.6045,
-            width: 8.847,
-            height: 7.209
-        )
-        let dateStr = PDFDate.format(createdAt)
-        let opacity = color.alpha > 0 ? Double(color.alpha) : 1.0
-        let apColor = PDFAppearanceGenerator.Color(
-            red: Double(color.red),
-            green: Double(color.green),
-            blue: Double(color.blue),
-            opacity: opacity
-        )
-        let apRef = writer.allocateObject(PDFAppearanceGenerator.caretStream(color: apColor))
-
-        let annotDict: [String: PDFObject] = [
-            "Type": .name("Annot"),
-            "Subtype": .name("Caret"),
-            "Rect": rectArray(rect),
-            "P": .indirectRef(objNum: page.pageObjNum, genNum: page.pageGenNum),
-            "F": .int(4),
-            "Subj": .string(PDFTextString.encode("InsertedText")),
-            "NM": .string(PDFTextString.encode(UUID().uuidString.uppercased())),
-            "T": .string(PDFTextString.encode(normalized(author))),
-            "Contents": .string(PDFTextString.encode(normalized(contents))),
-            "C": colorArray(color),
-            "CA": .real(opacity),
-            "CreationDate": .string(PDFTextString.encode(dateStr)),
-            "M": .string(PDFTextString.encode(dateStr)),
-            "AP": .dict(["N": .indirectRef(objNum: apRef.objNum, genNum: apRef.genNum)]),
-        ]
-
-        let annotRef = writer.allocateObject(.dict(annotDict))
-        writer.appendAnnot(annotRef, to: page)
-        if lazyAnnotIndex != nil {
-            lazyAnnotIndex?[annotRef.objNum] = (page: page, genNum: annotRef.genNum)
-        }
-    }
-
-    private func applyUpdate(
-        sourceID: String,
-        contents: String,
-        author: String,
-        color: Annotation.Color?,
-        modifiedAt: Date,
-        lazyAnnotIndex: [Int: (page: PDFPageRecord, genNum: Int)]?,
-        deletedObjNums: Set<Int>,
-        writer: PDFIncrementalWriter
-    ) throws {
-        guard let targetObjNum = Self.parseObjectNumber(from: sourceID),
-              !deletedObjNums.contains(targetObjNum) else {
-            throw WriterError.annotationNotFound(sourceID)
-        }
-        let found: (objNum: Int, genNum: Int, dict: [String: PDFObject])
-        if let index = lazyAnnotIndex, let indexed = writer.findAnnotation(objNum: targetObjNum, in: index) {
-            found = (indexed.objNum, indexed.genNum, indexed.dict)
-        } else if let direct = writer.findAnnotationDirect(objNum: targetObjNum) {
-            found = direct
-        } else {
-            throw WriterError.annotationNotFound(sourceID)
-        }
-
-        var dict = found.dict
-        dict["Contents"] = .string(PDFTextString.encode(normalized(contents)))
-        dict["T"] = .string(PDFTextString.encode(normalized(author)))
-        dict["M"] = .string(PDFTextString.encode(PDFDate.format(modifiedAt)))
-
-        if let color {
-            let existingOpacity = writer.resolve(dict["CA"])?.realValue ?? 1.0
-            let opacity = color.alpha > 0 ? Double(color.alpha) : (existingOpacity > 0 ? existingOpacity : 1.0)
-            let apMatchesExisting = dict["AP"] != nil && appearanceColorMatches(
-                in: dict,
-                color: color,
-                opacity: opacity,
-                writer: writer
-            )
-            dict["C"] = colorArray(color)
-            dict["CA"] = .real(opacity)
-
-            if !apMatchesExisting {
-                let apColor = PDFAppearanceGenerator.Color(
-                    red: Double(color.red),
-                    green: Double(color.green),
-                    blue: Double(color.blue),
-                    opacity: opacity
+            let nonEmpty = selection.pages.filter { !$0.quads.isEmpty }
+            let baseNM = UUID().uuidString.uppercased()
+            let apColor = Self.apColor(for: color)
+            for ps in nonEmpty {
+                let rect = PDFAppearanceGenerator.boundingRect(for: ps.quads)
+                let quads: [PDFObject] = ps.quads.flatMap { $0.points.flatMap { [.real(Double($0.x)), .real(Double($0.y))] } }
+                let nm = nonEmpty.count > 1 ? "\(baseNM)-\(ps.pageIndex)" : baseNM
+                try appendAnnotation(
+                    pageIndex: ps.pageIndex, subtype: subtype, subject: subject, flags: 4, rect: rect,
+                    nm: nm, contents: contents, author: author, color: color, createdAt: createdAt,
+                    extra: ["QuadPoints": .array(quads)],
+                    appearance: PDFAppearanceGenerator.markupStream(subtype: subtype, quads: ps.quads, rect: rect, color: apColor),
+                    session: &s
                 )
-                if let apStream = regeneratedAppearance(for: dict, color: apColor, writer: writer) {
-                    let apRef = writer.allocateObject(apStream)
-                    dict["AP"] = .dict(["N": .indirectRef(objNum: apRef.objNum, genNum: apRef.genNum)])
+            }
+
+        case let .createNote(loc, contents, author, color, createdAt):
+            try appendAnnotation(
+                pageIndex: loc.pageIndex, subtype: "Text", subject: "Sticky Note", flags: 28,
+                rect: CGRect(x: loc.point.x - 10, y: loc.point.y - 10, width: 20, height: 20),
+                nm: UUID().uuidString.uppercased(), contents: contents, author: author, color: color, createdAt: createdAt,
+                extra: ["Name": .name("Comment"), "Open": .bool(false)],
+                appearance: PDFAppearanceGenerator.noteStream(color: Self.apColor(for: color)),
+                session: &s
+            )
+
+        case let .createCaret(loc, contents, author, color, createdAt):
+            try appendAnnotation(
+                pageIndex: loc.pageIndex, subtype: "Caret", subject: "InsertedText", flags: 4,
+                rect: CGRect(x: loc.point.x - 4.4235, y: loc.point.y - 3.6045, width: 8.847, height: 7.209),
+                nm: UUID().uuidString.uppercased(), contents: contents, author: author, color: color, createdAt: createdAt,
+                extra: [:],
+                appearance: PDFAppearanceGenerator.caretStream(color: Self.apColor(for: color)),
+                session: &s
+            )
+
+        case let .update(sourceID, contents, author, color, modifiedAt):
+            let found = try resolveAnnotation(sourceID: sourceID, session: s)
+            var dict = found.dict
+            dict["Contents"] = .string(PDFTextString.encode(normalized(contents)))
+            dict["T"] = .string(PDFTextString.encode(normalized(author)))
+            dict["M"] = .string(PDFTextString.encode(PDFDate.format(modifiedAt)))
+            if let color {
+                let existingOpacity = s.writer.resolve(dict["CA"])?.realValue ?? 1.0
+                let opacity = color.alpha > 0 ? Double(color.alpha) : (existingOpacity > 0 ? existingOpacity : 1.0)
+                let apMatches = dict["AP"] != nil && appearanceColorMatches(in: dict, color: color, opacity: opacity, writer: s.writer)
+                dict["C"] = colorArray(color)
+                dict["CA"] = .real(opacity)
+                if !apMatches, let ap = regeneratedAppearance(for: dict, color: Self.apColor(for: color, opacity: opacity), writer: s.writer) {
+                    let ref = s.writer.allocateObject(ap)
+                    dict["AP"] = .dict(["N": .indirectRef(objNum: ref.objNum, genNum: ref.genNum)])
                 }
             }
-        }
+            s.writer.setObject(.dict(dict), number: found.objNum, generation: found.genNum)
 
-        writer.setObject(.dict(dict), number: found.objNum, generation: found.genNum)
+        case let .move(sourceID, rect, modifiedAt):
+            let found = try resolveAnnotation(sourceID: sourceID, session: s)
+            var dict = found.dict
+            dict["Rect"] = rectArray(rect)
+            dict["M"] = .string(PDFTextString.encode(PDFDate.format(modifiedAt)))
+            s.writer.setObject(.dict(dict), number: found.objNum, generation: found.genNum)
+
+        case let .delete(sourceID):
+            guard let objNum = Self.parseObjectNumber(from: sourceID), !s.deleted.contains(objNum),
+                  let found = s.writer.findAnnotationWithPage(objNum: objNum, pages: s.pages, lazyIndex: &s.lazyIndex) else {
+                throw WriterError.annotationNotFound(sourceID)
+            }
+            s.writer.removeAnnot(objNum: found.objNum, from: found.page)
+            s.deleted.insert(found.objNum)
+            s.lazyIndex?.removeValue(forKey: found.objNum)
+        }
     }
 
-    private func applyMove(
-        sourceID: String,
-        rect: CGRect,
-        modifiedAt: Date,
-        lazyAnnotIndex: [Int: (page: PDFPageRecord, genNum: Int)]?,
-        deletedObjNums: Set<Int>,
-        writer: PDFIncrementalWriter
+    private func appendAnnotation(
+        pageIndex: Int, subtype: String, subject: String, flags: Int64, rect: CGRect,
+        nm: String, contents: String, author: String, color: Annotation.Color, createdAt: Date,
+        extra: [String: PDFObject], appearance: PDFObject?, session s: inout Session
     ) throws {
-        guard let targetObjNum = Self.parseObjectNumber(from: sourceID),
-              !deletedObjNums.contains(targetObjNum) else {
-            throw WriterError.annotationNotFound(sourceID)
+        guard s.pages.indices.contains(pageIndex) else { throw WriterError.pageIndexOutOfRange(pageIndex) }
+        let page = s.pages[pageIndex]
+        let dateStr = PDFDate.format(createdAt)
+        let opacity = color.alpha > 0 ? Double(color.alpha) : 1.0
+        var dict: [String: PDFObject] = [
+            "Type": .name("Annot"), "Subtype": .name(subtype), "Rect": rectArray(rect),
+            "P": .indirectRef(objNum: page.pageObjNum, genNum: page.pageGenNum), "F": .int(flags),
+            "Subj": .string(PDFTextString.encode(subject)), "NM": .string(PDFTextString.encode(nm)),
+            "T": .string(PDFTextString.encode(normalized(author))), "Contents": .string(PDFTextString.encode(normalized(contents))),
+            "C": colorArray(color), "CA": .real(opacity),
+            "CreationDate": .string(PDFTextString.encode(dateStr)), "M": .string(PDFTextString.encode(dateStr)),
+        ]
+        for (k, v) in extra { dict[k] = v }
+        if let appearance {
+            let ref = s.writer.allocateObject(appearance)
+            dict["AP"] = .dict(["N": .indirectRef(objNum: ref.objNum, genNum: ref.genNum)])
         }
-        let found: (objNum: Int, genNum: Int, dict: [String: PDFObject])
-        if let index = lazyAnnotIndex, let indexed = writer.findAnnotation(objNum: targetObjNum, in: index) {
-            found = (indexed.objNum, indexed.genNum, indexed.dict)
-        } else if let direct = writer.findAnnotationDirect(objNum: targetObjNum) {
-            found = direct
-        } else {
-            throw WriterError.annotationNotFound(sourceID)
-        }
-
-        var dict = found.dict
-        dict["Rect"] = rectArray(rect)
-        dict["M"] = .string(PDFTextString.encode(PDFDate.format(modifiedAt)))
-        writer.setObject(.dict(dict), number: found.objNum, generation: found.genNum)
+        let annotRef = s.writer.allocateObject(.dict(dict))
+        s.writer.appendAnnot(annotRef, to: page)
+        if s.lazyIndex != nil { s.lazyIndex?[annotRef.objNum] = (page, annotRef.genNum) }
     }
 
-    private func applyDelete(
-        sourceID: String,
-        pages: [PDFPageRecord],
-        lazyAnnotIndex: inout [Int: (page: PDFPageRecord, genNum: Int)]?,
-        deletedObjNums: inout Set<Int>,
-        writer: PDFIncrementalWriter
-    ) throws {
-        guard let targetObjNum = Self.parseObjectNumber(from: sourceID),
-              !deletedObjNums.contains(targetObjNum),
-              let found = writer.findAnnotationWithPage(
-                  objNum: targetObjNum,
-                  pages: pages,
-                  lazyIndex: &lazyAnnotIndex
-              ) else {
+    private func resolveAnnotation(sourceID: String, session s: Session) throws -> (objNum: Int, genNum: Int, dict: [String: PDFObject]) {
+        guard let objNum = Self.parseObjectNumber(from: sourceID), !s.deleted.contains(objNum) else {
             throw WriterError.annotationNotFound(sourceID)
         }
-        writer.removeAnnot(objNum: found.objNum, from: found.page)
-        deletedObjNums.insert(found.objNum)
-        lazyAnnotIndex?.removeValue(forKey: found.objNum)
+        if let idx = s.lazyIndex, let found = s.writer.findAnnotation(objNum: objNum, in: idx) {
+            return (found.objNum, found.genNum, found.dict)
+        }
+        if let direct = s.writer.findAnnotationDirect(objNum: objNum) { return direct }
+        throw WriterError.annotationNotFound(sourceID)
     }
 
-    // MARK: - Appearance Helpers
+    // MARK: - Appearance & Formatting Helpers
 
-    private func appearanceColorMatches(
-        in dict: [String: PDFObject],
-        color: Annotation.Color,
-        opacity: Double,
-        writer: PDFIncrementalWriter
-    ) -> Bool {
-        guard let apDict = writer.resolve(dict["AP"])?.dictValue,
-              apDict["N"] != nil,
-              let colorComponents = writer.resolve(dict["C"])?.arrayValue,
-              colorComponents.count == 3,
-              let r = writer.resolve(colorComponents[0])?.realValue,
-              let g = writer.resolve(colorComponents[1])?.realValue,
-              let b = writer.resolve(colorComponents[2])?.realValue else {
-            return false
-        }
+    private func appearanceColorMatches(in dict: [String: PDFObject], color: Annotation.Color, opacity: Double, writer: PDFIncrementalWriter) -> Bool {
+        guard writer.resolve(dict["AP"])?.dictValue?["N"] != nil,
+              let comps = writer.resolve(dict["C"])?.arrayValue, comps.count == 3,
+              let r = writer.resolve(comps[0])?.realValue,
+              let g = writer.resolve(comps[1])?.realValue,
+              let b = writer.resolve(comps[2])?.realValue else { return false }
         let existingOpacity = writer.resolve(dict["CA"])?.realValue ?? 1.0
-        let tolerance = 1e-4
-        return abs(r - Double(color.red)) < tolerance
-            && abs(g - Double(color.green)) < tolerance
-            && abs(b - Double(color.blue)) < tolerance
-            && abs(existingOpacity - opacity) < tolerance
+        return abs(r - Double(color.red)) < 1e-4 && abs(g - Double(color.green)) < 1e-4
+            && abs(b - Double(color.blue)) < 1e-4 && abs(existingOpacity - opacity) < 1e-4
     }
 
-    private func regeneratedAppearance(
-        for dict: [String: PDFObject],
-        color: PDFAppearanceGenerator.Color,
-        writer: PDFIncrementalWriter
-    ) -> PDFObject? {
-        guard let subtype = writer.resolve(dict["Subtype"])?.nameValue else {
-            return nil
-        }
+    private func regeneratedAppearance(for dict: [String: PDFObject], color: PDFAppearanceGenerator.Color, writer: PDFIncrementalWriter) -> PDFObject? {
+        guard let subtype = writer.resolve(dict["Subtype"])?.nameValue else { return nil }
         switch subtype {
         case "Highlight", "Underline", "StrikeOut":
-            let quads = extractQuads(from: writer.resolve(dict["QuadPoints"]), writer: writer)
+            let nums = (writer.resolve(dict["QuadPoints"])?.arrayValue ?? []).compactMap { writer.resolve($0)?.realValue }
+            let quads = stride(from: 0, through: nums.count - 8, by: 8).map { b in
+                PDFMarkupQuad(topLeft: CGPoint(x: nums[b], y: nums[b + 1]), topRight: CGPoint(x: nums[b + 2], y: nums[b + 3]),
+                              bottomLeft: CGPoint(x: nums[b + 4], y: nums[b + 5]), bottomRight: CGPoint(x: nums[b + 6], y: nums[b + 7]))
+            }
             guard !quads.isEmpty else { return nil }
-            let rect = writer.resolve(dict["Rect"])?.cgRectValue
-                ?? PDFAppearanceGenerator.boundingRect(for: quads)
-            return PDFAppearanceGenerator.markupStream(
-                subtype: subtype,
-                quads: quads,
-                rect: rect,
-                color: color
-            )
-        case "Text":
-            return PDFAppearanceGenerator.noteStream(color: color)
-        case "Caret":
-            return PDFAppearanceGenerator.caretStream(color: color)
-        default:
-            return nil
+            let rect = writer.resolve(dict["Rect"])?.cgRectValue ?? PDFAppearanceGenerator.boundingRect(for: quads)
+            return PDFAppearanceGenerator.markupStream(subtype: subtype, quads: quads, rect: rect, color: color)
+        case "Text": return PDFAppearanceGenerator.noteStream(color: color)
+        case "Caret": return PDFAppearanceGenerator.caretStream(color: color)
+        default: return nil
         }
-    }
-
-    private func extractQuads(
-        from object: PDFObject?,
-        writer: PDFIncrementalWriter
-    ) -> [PDFMarkupQuad] {
-        guard let array = object?.arrayValue, array.count >= 8 else {
-            return []
-        }
-        let nums = array.compactMap { writer.resolve($0)?.realValue }
-        let count = nums.count / 8
-        var quads: [PDFMarkupQuad] = []
-        quads.reserveCapacity(count)
-        for i in 0..<count {
-            let b = i * 8
-            quads.append(
-                PDFMarkupQuad(
-                    topLeft: CGPoint(x: nums[b], y: nums[b + 1]),
-                    topRight: CGPoint(x: nums[b + 2], y: nums[b + 3]),
-                    bottomLeft: CGPoint(x: nums[b + 4], y: nums[b + 5]),
-                    bottomRight: CGPoint(x: nums[b + 6], y: nums[b + 7])
-                )
-            )
-        }
-        return quads
     }
 
     static func parseObjectNumber(from sourceID: String) -> Int? {
-        let trimmed = sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let firstToken = trimmed.split(separator: " ").first.map(String.init) ?? trimmed
-        guard let num = Int(firstToken), num > 0 else { return nil }
+        let token = sourceID.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ").first
+        guard let num = token.flatMap({ Int($0) }), num > 0 else { return nil }
         return num
     }
 
-    private func normalized(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func apColor(for c: Annotation.Color, opacity: Double? = nil) -> PDFAppearanceGenerator.Color {
+        .init(red: Double(c.red), green: Double(c.green), blue: Double(c.blue), opacity: opacity ?? (c.alpha > 0 ? Double(c.alpha) : 1.0))
     }
 
-    private func rectArray(_ rect: CGRect) -> PDFObject {
-        .array([
-            .real(Double(rect.minX)),
-            .real(Double(rect.minY)),
-            .real(Double(rect.maxX)),
-            .real(Double(rect.maxY)),
-        ])
-    }
-
-    private func colorArray(_ color: Annotation.Color) -> PDFObject {
-        .array([
-            .real(Double(color.red)),
-            .real(Double(color.green)),
-            .real(Double(color.blue)),
-        ])
-    }
+    private func normalized(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private func rectArray(_ r: CGRect) -> PDFObject { .array([.real(Double(r.minX)), .real(Double(r.minY)), .real(Double(r.maxX)), .real(Double(r.maxY))]) }
+    private func colorArray(_ c: Annotation.Color) -> PDFObject { .array([.real(Double(c.red)), .real(Double(c.green)), .real(Double(c.blue))]) }
 }

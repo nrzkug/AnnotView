@@ -1,24 +1,16 @@
 import AppKit
 import SwiftUI
 
-/// Everything a preview popover needs to render and report back for one
-/// annotation. Kept as a value so a visible popover can swap previews in place.
 struct AnnotationPreviewConfiguration {
     var annotation: Annotation
-    /// Opens the card with its comment editor already active.
     var startEditing: Bool
-    /// Monotonic counter bumped when an already-open preview is asked to enter edit mode.
     var editRequestID: Int = 0
     let onSave: @MainActor (String) async -> Bool
     let onUpdateStatus: @MainActor (Annotation.Status) async -> Bool
     let onHeightChange: @MainActor (CGFloat) -> Void
-    /// The user interacted with the card; keep it open as a pinned preview.
     let onPin: @MainActor () -> Void
-    /// Temporary popover behaviour override while a status menu is tracking.
     let onStatusMenuTracking: @MainActor (Bool) -> Void
-    /// Reports transitions into or out of inline editing so coordinator state stays in sync.
     var onEditingChanged: @MainActor (Bool) -> Void = { _ in }
-    /// Dismisses the popover (e.g. when cancelling or saving leaves no comment to preview).
     let onDismiss: @MainActor () -> Void
 }
 
@@ -34,87 +26,35 @@ final class AnnotationPreviewModel {
     var configuration: AnnotationPreviewConfiguration
     @ObservationIgnored private(set) var pendingEdit: PendingEdit?
 
-    init(configuration: AnnotationPreviewConfiguration) {
-        self.configuration = configuration
-    }
-
-    func updatePendingEdit(_ edit: PendingEdit?) {
-        pendingEdit = edit
-    }
-
-    func consumePendingEdit() -> PendingEdit? {
-        defer { pendingEdit = nil }
-        return pendingEdit
-    }
+    init(configuration: AnnotationPreviewConfiguration) { self.configuration = configuration }
+    func updatePendingEdit(_ edit: PendingEdit?) { pendingEdit = edit }
+    func consumePendingEdit() -> PendingEdit? { defer { pendingEdit = nil }; return pendingEdit }
 }
 
-/// Hosts a single preview card and crossfades whenever the presented
-/// annotation changes. Hovering from one annotation to a neighbour therefore
-/// never closes the window and reopens it elsewhere; the card melts into the
-/// next one while the popover itself just repositions.
 struct AnnotationPreviewSwapView: View {
     var model: AnnotationPreviewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            AnnotationPopoverView(
-                annotation: model.configuration.annotation,
-                startEditing: model.configuration.startEditing,
-                editRequestID: model.configuration.editRequestID,
-                onSave: model.configuration.onSave,
-                onUpdateStatus: model.configuration.onUpdateStatus,
-                onHeightChange: model.configuration.onHeightChange,
-                onPin: model.configuration.onPin,
-                onStatusMenuTracking: model.configuration.onStatusMenuTracking,
-                onEditingChanged: model.configuration.onEditingChanged,
-                onDismiss: model.configuration.onDismiss,
-                onPendingEditChange: { contents in
-                    if let contents {
-                        let config = model.configuration
-                        model.updatePendingEdit(
-                            AnnotationPreviewModel.PendingEdit(
-                                annotation: config.annotation,
-                                contents: contents,
-                                onSave: config.onSave
-                            )
-                        )
-                    } else {
-                        model.updatePendingEdit(nil)
-                    }
-                }
-            )
-            .id(model.configuration.annotation.id)
-            .transition(reduceMotion ? .identity : .opacity)
+            AnnotationPopoverView(model: model, initialConfig: model.configuration)
+                .id(model.configuration.annotation.id)
+                .transition(reduceMotion ? .identity : .opacity)
         }
-        .animation(
-            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
-            value: model.configuration.annotation.id
-        )
+        .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: model.configuration.annotation.id)
     }
 }
 
 struct AnnotationPopoverView: View {
-    let annotation: Annotation
-    let editRequestID: Int
-    let onSave: @MainActor (String) async -> Bool
-    let onUpdateStatus: @MainActor (Annotation.Status) async -> Bool
-    let onHeightChange: @MainActor (CGFloat) -> Void
-    let onPin: @MainActor () -> Void
-    let onStatusMenuTracking: @MainActor (Bool) -> Void
-    let onEditingChanged: @MainActor (Bool) -> Void
-    let onDismiss: @MainActor () -> Void
-    let onPendingEditChange: @MainActor (String?) -> Void
-
+    let model: AnnotationPreviewModel
     @State private var commentText: String
     @State private var status: Annotation.Status
-    @State private var isEditing = false
-    @State private var draft = ""
+    @State private var isEditing: Bool
+    @State private var draft: String
     @State private var isSaving = false
     @State private var isUpdatingStatus = false
     @State private var copied = false
     @State private var fullTextHeight: CGFloat?
-    @State private var hoveringCopy = false
     @State private var hoveringStatus = false
     @State private var menuTarget = AnnotationStatusMenuTarget()
     @State private var statusAnchorView: NSView?
@@ -127,294 +67,142 @@ struct AnnotationPopoverView: View {
     private static let textLineSpacing: CGFloat = 4
     private static let maxCommentHeight: CGFloat = 480
 
-    init(
-        annotation: Annotation,
-        startEditing: Bool = false,
-        editRequestID: Int = 0,
-        onSave: @escaping @MainActor (String) async -> Bool,
-        onUpdateStatus: @escaping @MainActor (Annotation.Status) async -> Bool,
-        onHeightChange: @escaping @MainActor (CGFloat) -> Void,
-        onPin: @escaping @MainActor () -> Void,
-        onStatusMenuTracking: @escaping @MainActor (Bool) -> Void,
-        onEditingChanged: @escaping @MainActor (Bool) -> Void = { _ in },
-        onDismiss: @escaping @MainActor () -> Void = {},
-        onPendingEditChange: @escaping @MainActor (String?) -> Void = { _ in }
-    ) {
-        self.annotation = annotation
-        self.editRequestID = editRequestID
-        self.onSave = onSave
-        self.onUpdateStatus = onUpdateStatus
-        self.onHeightChange = onHeightChange
-        self.onPin = onPin
-        self.onStatusMenuTracking = onStatusMenuTracking
-        self.onEditingChanged = onEditingChanged
-        self.onDismiss = onDismiss
-        self.onPendingEditChange = onPendingEditChange
-        let contents = annotation.contents?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    private var config: AnnotationPreviewConfiguration { model.configuration }
+    private var annotation: Annotation { config.annotation }
+
+    init(model: AnnotationPreviewModel, initialConfig: AnnotationPreviewConfiguration) {
+        self.model = model
+        let contents = initialConfig.annotation.contents?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         _commentText = State(initialValue: contents)
-        _status = State(initialValue: annotation.status)
-        _isEditing = State(initialValue: startEditing)
+        _status = State(initialValue: initialConfig.annotation.status)
+        _isEditing = State(initialValue: initialConfig.startEditing)
         _draft = State(initialValue: contents)
     }
 
-    private var sectionMorphTransition: AnyTransition {
-        reduceMotion
-            ? .identity
-            : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
-    }
-
     private var headerActionsTransition: AnyTransition {
-        reduceMotion
-            ? .identity
-            : .opacity.combined(with: .scale(scale: 0.94, anchor: .trailing))
+        reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.94, anchor: .trailing))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            if isEditing {
-                editorSection
-            } else {
-                commentSection
-            }
+            if isEditing { editorSection } else { commentSection }
         }
         .frame(width: Self.width, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-            onHeightChange(height)
-        }
-        .onChange(of: annotation.status) { _, newStatus in
-            if !isUpdatingStatus {
-                status = newStatus
-            }
-        }
-        .onChange(of: annotation.contents) { _, newContents in
-            let normalized = newContents?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let previousComment = commentText
+        .onGeometryChange(for: CGFloat.self, of: \.size.height) { config.onHeightChange($0) }
+        .onChange(of: annotation.status) { _, next in if !isUpdatingStatus { status = next } }
+        .onChange(of: annotation.contents) { _, next in
+            let normalized = next?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let prev = commentText
             commentText = normalized
-            if !isEditing || draft.trimmingCharacters(in: .whitespacesAndNewlines) == previousComment {
-                draft = normalized
-            }
+            if !isEditing || draft.trimmingCharacters(in: .whitespacesAndNewlines) == prev { draft = normalized }
         }
-        .onChange(of: editRequestID) { _, _ in
-            beginEditing()
-        }
+        .onChange(of: config.editRequestID) { _, _ in beginEditing() }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
             kindIcon
-
             VStack(alignment: .leading, spacing: 1) {
-                Text(authorText)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
+                Text(annotation.author?.trimmedNilIfEmpty ?? "Unknown author")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
                 Text(dateText)
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .layoutPriority(1)
+            .frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
 
             if isEditing {
                 HStack(spacing: 6) {
-                    GhostIconButton(
-                        icon: "x",
-                        help: "Cancel editing (Esc)",
-                        tint: .secondary,
-                        enabled: !isSaving
-                    ) {
-                        cancelEditing()
-                    }
+                    GhostIconButton(icon: "x", help: "Cancel editing (Esc)", enabled: !isSaving) { cancelEditing() }
                     if isSaving {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .frame(width: 28, height: 28)
-                            .accessibilityLabel("Saving comment")
-                            .transition(reduceMotion ? .identity : .opacity)
+                        ProgressView().controlSize(.mini).frame(width: 28, height: 28)
+                            .accessibilityLabel("Saving comment").transition(reduceMotion ? .identity : .opacity)
                     } else {
-                        GhostIconButton(
-                            icon: "check",
-                            help: "Save comment (⌘↩)",
-                            tint: .accentColor,
-                            enabled: !isSaving
-                        ) {
-                            commitEditing()
-                        }
-                        .transition(reduceMotion ? .identity : .opacity)
+                        GhostIconButton(icon: "check", help: "Save comment (⌘↩)", tint: .accentColor, enabled: !isSaving) { commitEditing() }
+                            .transition(reduceMotion ? .identity : .opacity)
                     }
                 }
-                .animation(
-                    ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
-                    value: isSaving
-                )
+                .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: isSaving)
                 .transition(headerActionsTransition)
             } else {
                 HStack(spacing: 6) {
-                    copyButton
-                    GhostIconButton(icon: "pencil", help: "Edit comment", tint: .secondary) {
-                        beginEditing()
-                    }
+                    GhostIconButton(icon: copied ? "check" : "copy", help: copied ? "Copied" : "Copy comment",
+                                    tint: copied ? .green : .secondary, background: copied ? Color.green.opacity(0.12) : nil) { copyComment() }
+                    GhostIconButton(icon: "pencil", help: "Edit comment") { beginEditing() }
                 }
                 .transition(headerActionsTransition)
             }
-
             statusPill
         }
-        .animation(
-            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
-            value: isEditing
-        )
+        .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: isEditing)
         .padding(.init(top: 12, leading: 14, bottom: 0, trailing: 12))
     }
 
     private var kindIcon: some View {
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-            .fill(annotationTint.opacity(0.17))
-            .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(annotationInk.opacity(0.30), lineWidth: 1)
-            }
-            .overlay {
-                Image(annotation.kind.iconName, bundle: .module)
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(annotationInk)
-                    .frame(width: 15, height: 15)
-            }
+        let tint = annotation.color.swiftUIColor
+        let ink = tint.mix(with: colorScheme == .dark ? .white : .black, by: colorScheme == .dark ? 0.35 : 0.34)
+        return RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(tint.opacity(0.17))
+            .overlay { RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(ink.opacity(0.30), lineWidth: 1) }
+            .overlay { Image(annotation.kind.iconName, bundle: .module).resizable().scaledToFit().foregroundStyle(ink).frame(width: 15, height: 15) }
             .frame(width: 27, height: 27)
-            .accessibilityLabel(annotation.kind.displayName)
-            .help(annotation.kind.displayName)
-    }
-
-    private var copyButton: some View {
-        GhostIconButton(
-            icon: copied ? "check" : "copy",
-            help: copied ? "Copied" : "Copy comment",
-            tint: copied ? .green : .secondary,
-            background: copied ? Color.green.opacity(0.12) : nil,
-            isHovering: $hoveringCopy
-        ) {
-            copyComment()
-        }
+            .accessibilityLabel(annotation.kind.displayName).help(annotation.kind.displayName)
     }
 
     private var statusPill: some View {
-        Button {
-            // Choosing a status is a deliberate interaction: pin the preview so
-            // the hover dismiss monitor cannot close it while the menu is open.
-            onPin()
-            showStatusMenu()
-        } label: {
+        let tint: Color = (status == .none || status == .unmarked) ? .primary.opacity(0.72) : status.tint
+        return Button { config.onPin(); showStatusMenu() } label: {
             HStack(spacing: 4) {
-                icon(status.iconName, size: 11)
-                Text(status.displayName)
-                    .font(.system(size: 11, weight: .medium))
-                icon("chevron-down", size: 9)
-                    .opacity(0.68)
+                Image(status.iconName, bundle: .module).resizable().scaledToFit().frame(width: 11, height: 11)
+                Text(status.displayName).font(.system(size: 11, weight: .medium))
+                Image("chevron-down", bundle: .module).resizable().scaledToFit().frame(width: 9, height: 9).opacity(0.68)
             }
-            .foregroundStyle(statusTint)
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(statusTint.opacity(hoveringStatus ? 0.17 : 0.11))
+            .foregroundStyle(tint).padding(.horizontal, 8).frame(height: 26)
+            .background(tint.opacity(hoveringStatus ? 0.17 : 0.11))
             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(statusTint.opacity(hoveringStatus ? 0.36 : 0.26), lineWidth: 1)
-            }
+            .overlay { RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(tint.opacity(hoveringStatus ? 0.36 : 0.26), lineWidth: 1) }
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .background(MenuAnchorView(view: $statusAnchorView))
         }
-        .buttonStyle(PressSinkButtonStyle())
-        .fixedSize()
-        .disabled(isSaving || isUpdatingStatus)
-        .opacity((isSaving || isUpdatingStatus) ? 0.55 : 1)
-        .animation(
-            ReaderMotion.hover(hoveringStatus, reduceMotion: reduceMotion),
-            value: hoveringStatus
-        )
-        .animation(
-            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
-            value: isSaving || isUpdatingStatus
-        )
-        .animation(
-            ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion),
-            value: status
-        )
+        .buttonStyle(PressSinkButtonStyle()).fixedSize()
+        .disabled(isSaving || isUpdatingStatus).opacity((isSaving || isUpdatingStatus) ? 0.55 : 1)
+        .animation(ReaderMotion.hover(hoveringStatus, reduceMotion: reduceMotion), value: hoveringStatus)
+        .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: isSaving || isUpdatingStatus)
+        .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: status)
         .onHover { hoveringStatus = $0 }
-        .accessibilityLabel("Review status: \(status.displayName)")
-        .help("\(status.displayName): \(status.help)")
+        .accessibilityLabel("Review status: \(status.displayName)").help("\(status.displayName): \(status.help)")
     }
 
     private func showStatusMenu() {
-        guard let anchor = statusAnchorView,
-              let window = anchor.window else { return }
-        let rectOnScreen = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
-
-        menuTarget.onSelect = { next in
-            if let next { applyStatus(next) }
-        }
-        // A semitransient popover closes when a menu item is clicked (the menu
-        // is another window); switch to app-defined behaviour while tracking so
-        // the status change does not also dismiss the preview.
-        onStatusMenuTracking(true)
-        defer { onStatusMenuTracking(false) }
-
-        let menu = AnnotationStatusMenu.make(
-            selection: status,
-            includeAll: false,
-            target: menuTarget
-        )
-        menu.popUp(
-            positioning: nil,
-            at: NSPoint(x: max(rectOnScreen.maxX - menu.size.width, 8), y: rectOnScreen.minY - 6),
-            in: nil
-        )
+        guard let anchor = statusAnchorView, let window = anchor.window else { return }
+        let rect = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+        menuTarget.onSelect = { if let next = $0 { applyStatus(next) } }
+        config.onStatusMenuTracking(true); defer { config.onStatusMenuTracking(false) }
+        let menu = AnnotationStatusMenu.make(selection: status, includeAll: false, target: menuTarget)
+        menu.popUp(positioning: nil, at: NSPoint(x: max(rect.maxX - menu.size.width, 8), y: rect.minY - 6), in: nil)
     }
 
-    private func icon(_ name: String, size: CGFloat) -> some View {
-        Image(name, bundle: .module)
-            .resizable()
-            .scaledToFit()
-            .frame(width: size, height: size)
-    }
+    private var displayText: String { commentText.isEmpty ? "No comment text" : commentText }
 
     private var commentSection: some View {
-        Group {
-            if effectiveFullTextHeight > Self.maxCommentHeight + 0.5 {
-                ScrollView(.vertical) {
-                    commentText(for: displayText)
-                }
-                .frame(height: Self.maxCommentHeight)
+        let effectiveH = fullTextHeight ?? Self.measuredTextHeight(displayText)
+        return Group {
+            if effectiveH > Self.maxCommentHeight + 0.5 {
+                ScrollView(.vertical) { commentTextView.textSelection(.enabled) }.frame(height: Self.maxCommentHeight)
             } else {
-                commentText(for: displayText)
+                commentTextView.textSelection(.enabled)
             }
         }
         .padding(.init(top: 10, leading: 14, bottom: 14, trailing: 14))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .topLeading) {
-            measurableCommentText(for: displayText)
-                .padding(.horizontal, 14)
-                .hidden()
-                .accessibilityHidden(true)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                    fullTextHeight = $0
-                }
+            commentTextView.padding(.horizontal, 14).hidden().accessibilityHidden(true)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { fullTextHeight = $0 }
         }
     }
 
-    private func commentText(for text: String) -> some View {
-        measurableCommentText(for: text)
-            .textSelection(.enabled)
-    }
-
-    private func measurableCommentText(for text: String) -> some View {
-        Text(text)
+    private var commentTextView: some View {
+        Text(displayText)
             .font(.system(size: Self.textFontSize))
             .foregroundStyle(commentText.isEmpty ? .secondary : .primary)
             .lineSpacing(Self.textLineSpacing)
@@ -422,266 +210,124 @@ struct AnnotationPopoverView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var draftBinding: Binding<String> {
-        Binding(
-            get: { draft },
-            set: { newValue in
-                draft = newValue
-                syncPendingEdit(
-                    editing: isEditing,
-                    draftText: newValue,
-                    savedText: commentText,
-                    saving: isSaving
-                )
-            }
-        )
-    }
-
     private var editorSection: some View {
-        InlineCommentEditor(
-            text: draftBinding,
-            font: .systemFont(ofSize: Self.textFontSize),
-            textColor: .labelColor,
-            lineSpacing: Self.textLineSpacing,
-            onCancel: { cancelEditing() },
-            onSubmit: { commitEditing() }
-        )
-        .frame(height: editorHeight)
-        .padding(.init(top: 10, leading: 14, bottom: 14, trailing: 14))
-        .disabled(isSaving)
-    }
-
-    private var editorHeight: CGFloat {
-        let measured = Self.measuredTextHeight(draft.isEmpty ? " " : draft)
-        return min(Self.maxCommentHeight, max(21, ceil(measured)))
-    }
-
-    private var displayText: String {
-        commentText.isEmpty ? "No comment text" : commentText
-    }
-
-    private var authorText: String {
-        annotation.author?.nilIfEmpty ?? "Unknown author"
+        let binding = Binding(get: { draft }, set: { draft = $0; syncPendingEdit($0) })
+        let height = min(Self.maxCommentHeight, max(21, ceil(Self.measuredTextHeight(draft.isEmpty ? " " : draft))))
+        return InlineCommentEditor(text: binding, onCancel: cancelEditing, onSubmit: commitEditing)
+            .frame(height: height)
+            .padding(.init(top: 10, leading: 14, bottom: 14, trailing: 14))
+            .disabled(isSaving)
     }
 
     private var dateText: String {
-        guard let date = annotation.createdDate,
-              Calendar.current.component(.year, from: date) >= 1980 else { return "No date" }
-        return date.formatted(date: .abbreviated, time: .shortened)
-            .replacingOccurrences(of: " at ", with: " · ")
-    }
-
-    private var annotationTint: Color {
-        Color(
-            red: annotation.color.red,
-            green: annotation.color.green,
-            blue: annotation.color.blue
-        )
-    }
-
-    private var annotationInk: Color {
-        annotationTint.mix(with: colorScheme == .dark ? .white : .black, by: colorScheme == .dark ? 0.35 : 0.34)
-    }
-
-    private var statusTint: Color {
-        switch status {
-        case .none, .unmarked: .primary.opacity(0.72)
-        default: status.tint
-        }
-    }
-
-    private var effectiveFullTextHeight: CGFloat {
-        fullTextHeight ?? Self.measuredTextHeight(displayText)
+        guard let date = annotation.createdDate, Calendar.current.component(.year, from: date) >= 1980 else { return "No date" }
+        return date.formatted(date: .abbreviated, time: .shortened).replacingOccurrences(of: " at ", with: " · ")
     }
 
     private func beginEditing() {
         guard !isEditing else { return }
-        draft = commentText
-        isEditing = true
-        onEditingChanged(true)
-        onPendingEditChange(nil)
+        draft = commentText; isEditing = true; config.onEditingChanged(true); model.updatePendingEdit(nil)
     }
 
     private func cancelEditing() {
         guard !isSaving else { return }
-        onPendingEditChange(nil)
-        if commentText.isEmpty {
-            onEditingChanged(false)
-            onDismiss()
-            return
-        }
-        draft = commentText
-        isEditing = false
-        onEditingChanged(false)
+        model.updatePendingEdit(nil)
+        if commentText.isEmpty { config.onEditingChanged(false); config.onDismiss(); return }
+        draft = commentText; isEditing = false; config.onEditingChanged(false)
     }
 
     private func commitEditing() {
         guard !isSaving else { return }
         let next = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        onPendingEditChange(nil)
-        isSaving = true
+        model.updatePendingEdit(nil); isSaving = true
         Task {
-            let saved = await onSave(next)
+            let saved = await config.onSave(next)
             isSaving = false
             if saved {
                 commentText = next
-                if next.isEmpty {
-                    onEditingChanged(false)
-                    onDismiss()
-                } else {
-                    isEditing = false
-                    onEditingChanged(false)
-                }
+                if next.isEmpty { config.onEditingChanged(false); config.onDismiss() }
+                else { isEditing = false; config.onEditingChanged(false) }
             } else {
-                syncPendingEdit(
-                    editing: isEditing,
-                    draftText: draft,
-                    savedText: commentText,
-                    saving: false
-                )
+                syncPendingEdit(draft)
             }
         }
     }
 
-    private func syncPendingEdit(
-        editing: Bool,
-        draftText: String,
-        savedText: String,
-        saving: Bool
-    ) {
-        guard editing, !saving else {
-            onPendingEditChange(nil)
-            return
-        }
-        let normalized = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        onPendingEditChange(normalized == savedText ? nil : normalized)
+    private func syncPendingEdit(_ text: String) {
+        guard isEditing, !isSaving else { model.updatePendingEdit(nil); return }
+        let norm = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.updatePendingEdit(norm == commentText ? nil : .init(annotation: annotation, contents: norm, onSave: config.onSave))
     }
 
     private func applyStatus(_ next: Annotation.Status) {
         guard next != status, !isUpdatingStatus else { return }
-        let previous = status
-        status = next
-        isUpdatingStatus = true
-        Task {
-            let saved = await onUpdateStatus(next)
-            isUpdatingStatus = false
-            if !saved { status = previous }
-        }
+        let prev = status; status = next; isUpdatingStatus = true
+        Task { let ok = await config.onUpdateStatus(next); isUpdatingStatus = false; if !ok { status = prev } }
     }
 
     private func copyComment() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(commentText, forType: .string)
-        ReaderMotion.perform(ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion)) {
-            copied = true
-        }
+        NSPasteboard.copyString(commentText)
+        ReaderMotion.perform(ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion)) { copied = true }
         Task {
             try? await Task.sleep(for: .seconds(1.4))
-            ReaderMotion.perform(ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion)) {
-                copied = false
-            }
+            ReaderMotion.perform(ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion)) { copied = false }
         }
     }
 
-    /// Approximate card height used to size the popover before its first layout pass.
     static func preferredHeight(for comment: String) -> CGFloat {
-        let text = comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        let measured = measuredTextHeight(text.isEmpty ? " " : text)
-        let clamped = min(measured, maxCommentHeight)
-        return max(84, 63 + ceil(clamped))
+        let t = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        return max(84, 63 + ceil(min(measuredTextHeight(t.isEmpty ? " " : t), maxCommentHeight)))
     }
 
     static func measuredTextHeight(_ text: String) -> CGFloat {
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = textLineSpacing
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: textFontSize),
-            .paragraphStyle: style
-        ]
+        let style = NSMutableParagraphStyle(); style.lineSpacing = textLineSpacing
         return (text as NSString).boundingRect(
             with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: attributes
+            attributes: [.font: NSFont.systemFont(ofSize: textFontSize), .paragraphStyle: style]
         ).height
     }
 }
 
 private struct GhostIconButton: View {
-    let icon: String
-    let help: String
+    let icon, help: String
     var tint: Color = .secondary
-    var background: Color?
+    var background: Color? = nil
     var enabled = true
-    var isHovering: Binding<Bool>?
     let action: () -> Void
 
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var effectiveHovering: Bool {
-        isHovering?.wrappedValue ?? hovering
-    }
-
     var body: some View {
         Button(action: action) {
             Image(icon, bundle: .module)
-                .resizable()
-                .scaledToFit()
-                .foregroundStyle(tint)
+                .resizable().scaledToFit().foregroundStyle(tint)
                 .contentTransition(.symbolEffect(.replace))
-                .animation(
-                    ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion),
-                    value: icon
-                )
-                .frame(width: 14, height: 14)
-                .frame(width: 28, height: 28)
-                .background(background ?? (effectiveHovering ? Color.primary.opacity(0.06) : Color.clear))
+                .animation(ReaderMotion.settle(ReaderMotion.quick, reduceMotion: reduceMotion), value: icon)
+                .frame(width: 14, height: 14).frame(width: 28, height: 28)
+                .background(background ?? (hovering ? Color.primary.opacity(0.06) : .clear))
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .contentShape(Rectangle())
-                .animation(
-                    ReaderMotion.hover(effectiveHovering, reduceMotion: reduceMotion),
-                    value: effectiveHovering
-                )
+                .animation(ReaderMotion.hover(hovering, reduceMotion: reduceMotion), value: hovering)
         }
         .buttonStyle(PressSinkButtonStyle(fixedWidth: 28))
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.4)
-        .animation(
-            ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion),
-            value: enabled
-        )
-        .onHover { value in
-            if let isHovering {
-                isHovering.wrappedValue = value
-            } else {
-                hovering = value
-            }
-        }
-        .help(help)
-        .accessibilityLabel(Text(help))
+        .disabled(!enabled).opacity(enabled ? 1 : 0.4)
+        .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: enabled)
+        .onHover { hovering = $0 }
+        .help(help).accessibilityLabel(Text(help))
     }
 }
 
 private final class InlineCommentTextView: NSTextView {
-    var onCancel: (() -> Void)?
-    var onSubmit: (() -> Void)?
+    var onCancel, onSubmit: (() -> Void)?
     private var didFocus = false
 
-    override func becomeFirstResponder() -> Bool {
-        let result = super.becomeFirstResponder()
-        if result {
-            NotificationCenter.default.post(name: .annotViewFirstResponderDidChange, object: self)
-        }
-        return result
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let result = super.resignFirstResponder()
-        if result {
-            NotificationCenter.default.post(name: .annotViewFirstResponderDidChange, object: self)
-        }
-        return result
+    override func becomeFirstResponder() -> Bool { notify(super.becomeFirstResponder()) }
+    override func resignFirstResponder() -> Bool { notify(super.resignFirstResponder()) }
+    private func notify(_ ok: Bool) -> Bool {
+        if ok { NotificationCenter.default.post(name: .annotViewFirstResponderDidChange, object: self) }
+        return ok
     }
 
     override func viewDidMoveToWindow() {
@@ -689,27 +335,18 @@ private final class InlineCommentTextView: NSTextView {
         guard window != nil, !didFocus else { return }
         didFocus = true
         DispatchQueue.main.async { [weak self] in
-            guard let self, let window = self.window else { return }
-            window.makeFirstResponder(self)
+            guard let self, let w = self.window else { return }
+            w.makeFirstResponder(self)
             self.setSelectedRange(NSRange(location: (self.string as NSString).length, length: 0))
         }
     }
 
-    override func cancelOperation(_ sender: Any?) {
-        onCancel?()
-    }
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 76 {
-            if event.modifierFlags.contains(.command) {
-                onSubmit?()
-                return
-            }
-            if event.modifierFlags.contains(.shift) {
-                // Shift+Return inserts a newline instead of committing.
-                insertNewlineIgnoringFieldEditor(nil)
-                return
-            }
+            if event.modifierFlags.contains(.command) { onSubmit?(); return }
+            if event.modifierFlags.contains(.shift) { insertNewlineIgnoringFieldEditor(nil); return }
         }
         super.keyDown(with: event)
     }
@@ -717,92 +354,50 @@ private final class InlineCommentTextView: NSTextView {
 
 private struct InlineCommentEditor: NSViewRepresentable {
     @Binding var text: String
-    let font: NSFont
-    let textColor: NSColor
-    let lineSpacing: CGFloat
-    let onCancel: () -> Void
-    let onSubmit: () -> Void
+    let onCancel, onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.contentView.drawsBackground = false
+        scroll.drawsBackground = false; scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true; scroll.contentView.drawsBackground = false
 
-        let textView = InlineCommentTextView()
-        textView.drawsBackground = false
-        textView.isRichText = false
-        textView.isEditable = true
-        textView.isSelectable = true
-        textView.allowsUndo = true
-        textView.font = font
-        textView.textColor = textColor
-        textView.textContainerInset = .zero
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.heightTracksTextView = false
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.textContainer?.containerSize = NSSize(
-            width: AnnotationPopoverView.width - 28,
-            height: CGFloat.greatestFiniteMagnitude
-        )
-        textView.onCancel = onCancel
-        textView.onSubmit = onSubmit
-
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = lineSpacing
-        textView.defaultParagraphStyle = style
-        textView.typingAttributes = [
-            .font: font,
-            .foregroundColor: textColor,
-            .paragraphStyle: style
-        ]
-
-        textView.delegate = context.coordinator
-        textView.string = text
-        scroll.documentView = textView
+        let tv = InlineCommentTextView()
+        tv.drawsBackground = false; tv.isRichText = false; tv.isEditable = true; tv.isSelectable = true; tv.allowsUndo = true
+        tv.font = .systemFont(ofSize: 13); tv.textColor = .labelColor
+        tv.textContainerInset = .zero; tv.textContainer?.lineFragmentPadding = 0
+        tv.isVerticallyResizable = true; tv.isHorizontallyResizable = false; tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true; tv.textContainer?.heightTracksTextView = false
+        tv.minSize = .zero; tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        let style = NSMutableParagraphStyle(); style.lineSpacing = 4
+        tv.defaultParagraphStyle = style
+        tv.typingAttributes = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor, .paragraphStyle: style]
+        tv.delegate = context.coordinator; tv.string = text
+        configure(tv, in: scroll)
+        scroll.documentView = tv
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let textView = scroll.documentView as? InlineCommentTextView else { return }
+        guard let tv = scroll.documentView as? InlineCommentTextView else { return }
         context.coordinator.parent = self
-        textView.onCancel = onCancel
-        textView.onSubmit = onSubmit
-        if textView.string != text {
-            textView.string = text
-        }
-        textView.font = font
-        textView.textColor = textColor
-        textView.textContainerInset = .zero
-        textView.textContainer?.lineFragmentPadding = 0
-        let width = scroll.contentSize.width > 0 ? scroll.contentSize.width : AnnotationPopoverView.width - 28
-        textView.textContainer?.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        if tv.string != text { tv.string = text }
+        configure(tv, in: scroll)
+    }
+
+    private func configure(_ tv: InlineCommentTextView, in scroll: NSScrollView) {
+        tv.onCancel = onCancel; tv.onSubmit = onSubmit
+        let w = scroll.contentSize.width > 0 ? scroll.contentSize.width : AnnotationPopoverView.width - 28
+        tv.textContainer?.containerSize = NSSize(width: w, height: .greatestFiniteMagnitude)
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: InlineCommentEditor
-
-        init(_ parent: InlineCommentEditor) {
-            self.parent = parent
-        }
-
+        init(_ parent: InlineCommentEditor) { self.parent = parent }
         func textDidChange(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else { return }
-            parent.text = textView.string
+            if let tv = notification.object as? NSTextView { parent.text = tv.string }
         }
     }
-}
-
-private extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

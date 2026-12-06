@@ -1,126 +1,43 @@
 import AppKit
 import SwiftUI
 
-/// Like Kaka's main split, all three columns extend behind native window
-/// chrome. Annotation tools stay beside the window's inspector toggle.
-struct ReaderContentSplitView<Sidebar: View, Main: View, Inspector: View, Tools: View>: NSViewControllerRepresentable {
-    @Binding var isSidebarVisible: Bool
-    @Binding var isInspectorVisible: Bool
-    @Binding var chromeHeight: CGFloat
-    let annotationTool: AnnotationTool
-    let colorRevision: Int
-    @ViewBuilder let sidebar: () -> Sidebar
-    @ViewBuilder let main: () -> Main
-    @ViewBuilder let inspector: () -> Inspector
-    @ViewBuilder let tools: () -> Tools
-
-    func makeNSViewController(context: Context) -> ReaderSplitViewController<Sidebar, Main, Inspector, Tools> {
-        let sidebarVisibility = $isSidebarVisible
-        let inspectorVisibility = $isInspectorVisible
-        let height = $chromeHeight
-        return ReaderSplitViewController(
-            sidebar: sidebar(), main: main(), inspector: inspector(), tools: tools(),
-            sidebarVisible: isSidebarVisible, inspectorVisible: isInspectorVisible,
-            annotationTool: annotationTool, colorRevision: colorRevision,
-            onSidebarChange: { sidebarVisibility.wrappedValue = $0 },
-            onInspectorChange: { inspectorVisibility.wrappedValue = $0 },
-            onChromeHeightChange: { height.wrappedValue = $0 }
-        )
-    }
-
-    func updateNSViewController(
-        _ controller: ReaderSplitViewController<Sidebar, Main, Inspector, Tools>, context: Context
-    ) {
-        controller.update(
-            sidebar: sidebar(), main: main(), inspector: inspector(), tools: tools(),
-            sidebarVisible: isSidebarVisible, inspectorVisible: isInspectorVisible,
-            annotationTool: annotationTool, colorRevision: colorRevision
-        )
-    }
-
-    func sizeThatFits(
-        _ proposal: ProposedViewSize,
-        nsViewController: ReaderSplitViewController<Sidebar, Main, Inspector, Tools>,
-        context: Context
-    ) -> CGSize? {
-        CGSize(width: proposal.width ?? 1_200, height: proposal.height ?? 760)
-    }
-}
-
 private enum SplitViewDefaultsKey {
     static let sidebarWidth = "readerSidebarWidth"
     static let inspectorWidth = "readerInspectorWidth"
 }
 
-private final class SplitViewWidthPersister: @unchecked Sendable {
+@MainActor
+private final class SplitViewWidthPersister {
     private let defaults: UserDefaults
     private let debounceInterval: TimeInterval
-    private let lock = NSLock()
     private var pendingSidebarWidth: Double?
     private var pendingInspectorWidth: Double?
     private var workItem: DispatchWorkItem?
 
     init(defaults: UserDefaults = .standard, debounceInterval: TimeInterval = 0.25) {
-        self.defaults = defaults
-        self.debounceInterval = debounceInterval
+        (self.defaults, self.debounceInterval) = (defaults, debounceInterval)
     }
 
-    deinit {
-        flush()
-    }
+    isolated deinit { flush() }
 
     func persistedWidth(forKey key: String, default fallback: CGFloat) -> CGFloat {
-        guard let number = defaults.object(forKey: key) as? NSNumber else {
-            return fallback
-        }
-        let value = CGFloat(number.doubleValue)
-        return value > 0 ? value : fallback
+        (defaults.object(forKey: key) as? NSNumber).flatMap { $0.doubleValue > 0 ? CGFloat($0.doubleValue) : nil } ?? fallback
     }
 
     func record(sidebarWidth: Double?, inspectorWidth: Double?) {
-        lock.lock()
-        if let sidebarWidth, sidebarWidth > 0 {
-            pendingSidebarWidth = sidebarWidth
-        }
-        if let inspectorWidth, inspectorWidth > 0 {
-            pendingInspectorWidth = inspectorWidth
-        }
-        let hasPending = pendingSidebarWidth != nil || pendingInspectorWidth != nil
-        workItem?.cancel()
-        let nextWorkItem: DispatchWorkItem?
-        if hasPending {
-            let item = DispatchWorkItem { [weak self] in
-                self?.flush()
-            }
-            workItem = item
-            nextWorkItem = item
-        } else {
-            workItem = nil
-            nextWorkItem = nil
-        }
-        lock.unlock()
-
-        if let nextWorkItem {
-            DispatchQueue.main.asyncAfter(deadline: .now() + debounceInterval, execute: nextWorkItem)
-        }
+        if let w = sidebarWidth, w > 0 { pendingSidebarWidth = w }
+        if let w = inspectorWidth, w > 0 { pendingInspectorWidth = w }
+        workItem?.cancel(); workItem = nil
+        guard pendingSidebarWidth != nil || pendingInspectorWidth != nil else { return }
+        let item = DispatchWorkItem { [weak self] in self?.flush() }
+        workItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + debounceInterval, execute: item)
     }
 
     func flush() {
-        lock.lock()
-        workItem?.cancel()
-        workItem = nil
-        let sidebarWidth = pendingSidebarWidth
-        let inspectorWidth = pendingInspectorWidth
-        pendingSidebarWidth = nil
-        pendingInspectorWidth = nil
-        lock.unlock()
-
-        if let sidebarWidth {
-            defaults.set(sidebarWidth, forKey: SplitViewDefaultsKey.sidebarWidth)
-        }
-        if let inspectorWidth {
-            defaults.set(inspectorWidth, forKey: SplitViewDefaultsKey.inspectorWidth)
-        }
+        workItem?.cancel(); workItem = nil
+        if let w = pendingSidebarWidth { defaults.set(w, forKey: SplitViewDefaultsKey.sidebarWidth); pendingSidebarWidth = nil }
+        if let w = pendingInspectorWidth { defaults.set(w, forKey: SplitViewDefaultsKey.inspectorWidth); pendingInspectorWidth = nil }
     }
 }
 
@@ -131,69 +48,78 @@ private final class ReaderChromeHostingView<Content: View>: NSHostingView<Conten
 
 private final class ReaderPaneController<Content: View>: NSViewController {
     let host: NSHostingView<Content>
-
     init(rootView: Content) {
         host = ReaderChromeHostingView(rootView: rootView)
         host.safeAreaRegions = []
         host.sizingOptions = []
         super.init(nibName: nil, bundle: nil)
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
     override func loadView() { view = host }
 }
 
-/// Keep actions off NSSplitViewController's toolbar validation path, as Kaka
-/// does, so a dismissed sheet cannot leave a sidebar toggle disabled.
-private final class ReaderToolbarAction: NSObject {
-    private let handler: () -> Void
-    init(_ handler: @escaping () -> Void) { self.handler = handler }
-    @objc func fire() { handler() }
+private final class ClosureActionTarget: NSObject {
+    var handler: ((Any?) -> Void)?
+    init(_ handler: ((Any?) -> Void)? = nil) { self.handler = handler }
+    @objc func trigger() { handler?(nil) }
+    @objc func fire(_ sender: Any?) { handler?(sender) }
 }
+
+private enum ReaderToolbarID {
+    static let toolColor = NSToolbarItem.Identifier("annotview.annotationColor")
+    static let tools = NSToolbarItem.Identifier("annotview.annotationTools")
+    static let filter = NSToolbarItem.Identifier("annotview.annotationFilter")
+    static let sidebar = NSToolbarItem.Identifier("annotview.sidebar")
+    static let inspector = NSToolbarItem.Identifier("annotview.inspector")
+}
+
+private let readerColorPresets: [(name: String, color: Annotation.Color)] = [
+    ("Yellow", .init(red: 1, green: 0.819611, blue: 0, alpha: 1)),
+    ("Green", .init(red: 0.243, green: 0.725, blue: 0.353, alpha: 1)),
+    ("Red", .init(red: 0.972549, green: 0.392151, blue: 0.392151, alpha: 1)),
+    ("Purple", .init(red: 0.588242, green: 0.262741, blue: 0.988235, alpha: 1)),
+    ("Blue", .init(red: 0, green: 0.478, blue: 1, alpha: 1)),
+]
 
 final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View, Tools: View>:
     NSSplitViewController, NSToolbarDelegate {
+    private typealias ToolbarID = ReaderToolbarID
+
     private let sidebarHost: ReaderPaneController<Sidebar>
     private let mainHost: ReaderPaneController<Main>
     private let inspectorHost: ReaderPaneController<Inspector>
-    private var toolsHost: NSHostingView<Tools>?
     private var toolsRoot: Tools
-    private let sidebarItem: NSSplitViewItem
-    private let inspectorItem: NSSplitViewItem
-    private let onSidebarChange: (Bool) -> Void
-    private let onInspectorChange: (Bool) -> Void
+    private let sidebarItem, inspectorItem: NSSplitViewItem
+    private let onSidebarChange, onInspectorChange: (Bool) -> Void
     private let onChromeHeightChange: (CGFloat) -> Void
+    private let onStatusFilterChange: (Annotation.Status?) -> Void
     private var observations: [NSKeyValueObservation] = []
-    private var actions: [ReaderToolbarAction] = []
+    private var actions: [ClosureActionTarget] = []
     private var annotationTool: AnnotationTool
     private var colorRevision: Int
-    private(set) var colorToolbarItem: NSMenuToolbarItem?
-    private let colorMenuTarget = ToolbarColorMenuTarget()
+    private var statusFilter: Annotation.Status?
+    private var hasAnnotations: Bool
+    private(set) weak var colorToolbarItem: NSMenuToolbarItem?
+    private(set) weak var filterToolbarItem: NSMenuToolbarItem?
+    private let colorMenuTarget = ClosureActionTarget()
+    private let filterMenuTarget = AnnotationStatusMenuTarget()
     private let widthPersister: SplitViewWidthPersister
     private var collapsingItemIDs: Set<ObjectIdentifier> = []
-    private var isSyncing = false
-    private var isApplyingInitialWidths = false
-    private var didInstallChrome = false
-    private var didSetInitialWidths = false
-    private var didAutoCollapseForNarrowWidth = false
+    private var animatingTargetCollapsed: [ObjectIdentifier: Bool] = [:]
+    private var collapseTokens: [ObjectIdentifier: Int] = [:]
+    private var desiredSidebarCollapsed, desiredInspectorCollapsed: Bool
+    private var isSyncing = false, isSyncingToolbar = false, isApplyingInitialWidths = false
+    private var didInstallChrome = false, didSetInitialWidths = false, didAutoCollapseNarrow = false
     private var reportedChromeHeight: CGFloat?
-
-    private var toolColorID: NSToolbarItem.Identifier { .init("annotview.annotationColor") }
-    private var toolsID: NSToolbarItem.Identifier { .init("annotview.annotationTools") }
-    private var sidebarID: NSToolbarItem.Identifier { .init("annotview.sidebar") }
-    private var inspectorID: NSToolbarItem.Identifier { .init("annotview.inspector") }
 
     init(
         sidebar: Sidebar, main: Main, inspector: Inspector, tools: Tools,
-        sidebarVisible: Bool, inspectorVisible: Bool,
-        annotationTool: AnnotationTool, colorRevision: Int,
-        defaults: UserDefaults = .standard,
-        widthPersistDebounceInterval: TimeInterval = 0.25,
-        onSidebarChange: @escaping (Bool) -> Void,
-        onInspectorChange: @escaping (Bool) -> Void,
-        onChromeHeightChange: @escaping (CGFloat) -> Void
+        sidebarVisible: Bool, inspectorVisible: Bool, annotationTool: AnnotationTool, colorRevision: Int,
+        statusFilter: Annotation.Status? = nil, hasAnnotations: Bool = true,
+        defaults: UserDefaults = .standard, widthPersistDebounceInterval: TimeInterval = 0.25,
+        onSidebarChange: @escaping (Bool) -> Void, onInspectorChange: @escaping (Bool) -> Void,
+        onChromeHeightChange: @escaping (CGFloat) -> Void,
+        onStatusFilterChange: @escaping (Annotation.Status?) -> Void = { _ in }
     ) {
         sidebarHost = ReaderPaneController(rootView: sidebar)
         mainHost = ReaderPaneController(rootView: main)
@@ -201,32 +127,20 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
         toolsRoot = tools
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorHost)
-        self.annotationTool = annotationTool
-        self.colorRevision = colorRevision
-        self.widthPersister = SplitViewWidthPersister(
-            defaults: defaults,
-            debounceInterval: widthPersistDebounceInterval
-        )
-        self.onSidebarChange = onSidebarChange
-        self.onInspectorChange = onInspectorChange
-        self.onChromeHeightChange = onChromeHeightChange
+        self.annotationTool = annotationTool; self.colorRevision = colorRevision
+        self.statusFilter = statusFilter; self.hasAnnotations = hasAnnotations
+        self.desiredSidebarCollapsed = !sidebarVisible; self.desiredInspectorCollapsed = !inspectorVisible
+        self.widthPersister = SplitViewWidthPersister(defaults: defaults, debounceInterval: widthPersistDebounceInterval)
+        self.onSidebarChange = onSidebarChange; self.onInspectorChange = onInspectorChange
+        self.onChromeHeightChange = onChromeHeightChange; self.onStatusFilterChange = onStatusFilterChange
         super.init(nibName: nil, bundle: nil)
 
-        sidebarItem.canCollapse = true
-        sidebarItem.minimumThickness = 180
-        sidebarItem.maximumThickness = 360
-        sidebarItem.holdingPriority = .init(260)
-        sidebarItem.isCollapsed = !sidebarVisible
-
+        sidebarItem.canCollapse = true; sidebarItem.minimumThickness = 180; sidebarItem.maximumThickness = 360
+        sidebarItem.holdingPriority = .init(260); sidebarItem.isCollapsed = !sidebarVisible
         let mainItem = NSSplitViewItem(viewController: mainHost)
         mainItem.minimumThickness = 360
-        mainItem.allowsFullHeightLayout = true
-
-        inspectorItem.canCollapse = true
-        inspectorItem.minimumThickness = 260
-        inspectorItem.maximumThickness = 720
-        inspectorItem.holdingPriority = .init(260)
-        inspectorItem.isCollapsed = !inspectorVisible
+        inspectorItem.canCollapse = true; inspectorItem.minimumThickness = 260; inspectorItem.maximumThickness = 720
+        inspectorItem.holdingPriority = .init(260); inspectorItem.isCollapsed = !inspectorVisible
 
         for item in [sidebarItem, mainItem, inspectorItem] {
             item.allowsFullHeightLayout = true
@@ -236,98 +150,114 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
         splitView.autoresizingMask = [.width, .height]
 
         observations = [sidebarItem, inspectorItem].map { item in
-            item.observe(\.isCollapsed, options: [.new]) { [weak self] _, change in
-                let becameCollapsed = change.newValue ?? false
-                MainActor.assumeIsolated {
-                    guard let self, !self.isSyncing else { return }
-                    if becameCollapsed {
-                        self.flushPendingWidthPersistence()
-                    }
-                    self.onSidebarChange(!self.sidebarItem.isCollapsed)
-                    self.onInspectorChange(!self.inspectorItem.isCollapsed)
+            let itemID = ObjectIdentifier(item), isSidebar = item === sidebarItem
+            return item.observe(\.isCollapsed, options: [.new]) { [weak self] _, change in
+                let collapsed = change.newValue ?? false
+                runOnMainActor {
+                    guard let self, !self.isSyncing, self.animatingTargetCollapsed[itemID] == nil else { return }
+                    if collapsed { self.flushPendingWidthPersistence() }
+                    self.notifyCollapseChange(isSidebar: isSidebar, collapsed: collapsed)
                 }
             }
         }
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    isolated deinit {
+        observations.forEach { $0.invalidate() }
+        observations.removeAll(); actions.removeAll()
+        colorMenuTarget.handler = nil; filterMenuTarget.onSelect = nil
+        flushPendingWidthPersistence()
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func update(
         sidebar: Sidebar, main: Main, inspector: Inspector, tools: Tools,
-        sidebarVisible: Bool, inspectorVisible: Bool,
-        annotationTool: AnnotationTool, colorRevision: Int
+        sidebarVisible: Bool, inspectorVisible: Bool, annotationTool: AnnotationTool, colorRevision: Int,
+        statusFilter: Annotation.Status? = nil, hasAnnotations: Bool = true
     ) {
-        if self.annotationTool != annotationTool || self.colorRevision != colorRevision {
-            self.annotationTool = annotationTool
-            self.colorRevision = colorRevision
-            refreshColorToolbarItem()
-        }
-        isSyncing = true
-        setCollapsed(!sidebarVisible, for: sidebarItem)
-        setCollapsed(!inspectorVisible, for: inspectorItem)
-        isSyncing = false
+        updateState(sidebarVisible: sidebarVisible, inspectorVisible: inspectorVisible, annotationTool: annotationTool,
+                    colorRevision: colorRevision, statusFilter: statusFilter, hasAnnotations: hasAnnotations)
     }
 
-    func flushPendingWidthPersistence() {
-        widthPersister.flush()
+    func updateState(
+        sidebarVisible: Bool, inspectorVisible: Bool, annotationTool: AnnotationTool, colorRevision: Int,
+        statusFilter: Annotation.Status? = nil, hasAnnotations: Bool = true
+    ) {
+        if self.annotationTool != annotationTool || self.colorRevision != colorRevision {
+            self.annotationTool = annotationTool; self.colorRevision = colorRevision
+            refreshColorToolbarItem()
+        }
+        let nextSide = !sidebarVisible, nextInsp = !inspectorVisible
+        let filterChanged = self.statusFilter != statusFilter || self.hasAnnotations != hasAnnotations
+            || desiredInspectorCollapsed != nextInsp || inspectorItem.isCollapsed != nextInsp
+        (self.statusFilter, self.hasAnnotations, desiredSidebarCollapsed, desiredInspectorCollapsed) = (statusFilter, hasAnnotations, nextSide, nextInsp)
+        isSyncing = true
+        setCollapsed(nextSide, for: sidebarItem)
+        setCollapsed(nextInsp, for: inspectorItem)
+        isSyncing = false
+        if filterChanged { refreshFilterToolbarItem() }
+    }
+
+    func flushPendingWidthPersistence() { widthPersister.flush() }
+
+    private func notifyCollapseChange(isSidebar: Bool, collapsed: Bool) {
+        if isSidebar {
+            desiredSidebarCollapsed = collapsed; onSidebarChange(!collapsed)
+        } else {
+            desiredInspectorCollapsed = collapsed; onInspectorChange(!collapsed); refreshFilterToolbarItem()
+        }
     }
 
     private func setCollapsed(_ collapsed: Bool, for item: NSSplitViewItem) {
-        // SwiftUI also updates these roots for selection and document changes;
-        // only start an animation when visibility actually changes.
-        guard item.isCollapsed != collapsed else { return }
-        if collapsed {
-            flushPendingWidthPersistence()
-        }
-        guard view.window != nil,
-              !ReaderMotion.systemReduceMotion else {
+        let itemID = ObjectIdentifier(item)
+        guard (animatingTargetCollapsed[itemID] ?? item.isCollapsed) != collapsed else { return }
+        if collapsed { flushPendingWidthPersistence() }
+        guard view.window?.isVisible == true, !ReaderMotion.systemReduceMotion else {
+            collapseTokens[itemID, default: 0] &+= 1
+            animatingTargetCollapsed.removeValue(forKey: itemID)
+            collapsingItemIDs.remove(itemID)
             item.isCollapsed = collapsed
             return
         }
-        let itemID = ObjectIdentifier(item)
-        if collapsed {
-            collapsingItemIDs.insert(itemID)
-        } else {
-            collapsingItemIDs.remove(itemID)
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = ReaderMotion.panel
-            context.timingFunction = ReaderMotion.easeInOutTimingFunction()
+        let token = collapseTokens[itemID, default: 0] &+ 1
+        collapseTokens[itemID] = token
+        animatingTargetCollapsed[itemID] = collapsed
+        if collapsed { collapsingItemIDs.insert(itemID) } else { collapsingItemIDs.remove(itemID) }
+        let isSidebar = item === sidebarItem
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = ReaderMotion.panel
+            ctx.timingFunction = ReaderMotion.easeOutTimingFunction()
             item.animator().isCollapsed = collapsed
         } completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                _ = self?.collapsingItemIDs.remove(itemID)
+            runOnMainActor {
+                guard let self, self.collapseTokens[itemID] == token else { return }
+                self.animatingTargetCollapsed.removeValue(forKey: itemID)
+                self.collapsingItemIDs.remove(itemID)
+                let actual = isSidebar ? self.sidebarItem.isCollapsed : self.inspectorItem.isCollapsed
+                let desired = isSidebar ? self.desiredSidebarCollapsed : self.desiredInspectorCollapsed
+                if actual != desired { self.notifyCollapseChange(isSidebar: isSidebar, collapsed: actual) }
             }
         }
     }
 
     @discardableResult
     private func applyInitialWidthsIfNeeded(layoutIfNeeded: Bool = false) -> Bool {
-        guard !didSetInitialWidths, view.window != nil else { return false }
         let totalWidth = splitView.bounds.width
-        guard totalWidth > 0 else { return false }
-        didSetInitialWidths = true
-        isApplyingInitialWidths = true
+        guard !didSetInitialWidths, view.window != nil, totalWidth.isFinite, totalWidth > 0, splitView.arrangedSubviews.count >= 3 else { return false }
+        didSetInitialWidths = true; isApplyingInitialWidths = true
         defer { isApplyingInitialWidths = false }
         if !sidebarItem.isCollapsed {
-            let sidebarWidth = widthPersister.persistedWidth(forKey: SplitViewDefaultsKey.sidebarWidth, default: 260)
-            splitView.setPosition(min(sidebarWidth, totalWidth * 0.5), ofDividerAt: 0)
+            splitView.setPosition(min(widthPersister.persistedWidth(forKey: SplitViewDefaultsKey.sidebarWidth, default: 260), totalWidth * 0.5), ofDividerAt: 0)
         }
         if !inspectorItem.isCollapsed {
-            let inspectorWidth = widthPersister.persistedWidth(forKey: SplitViewDefaultsKey.inspectorWidth, default: 360)
-            splitView.setPosition(max(totalWidth - inspectorWidth, totalWidth * 0.5), ofDividerAt: 1)
+            splitView.setPosition(max(totalWidth - widthPersister.persistedWidth(forKey: SplitViewDefaultsKey.inspectorWidth, default: 360), totalWidth * 0.5), ofDividerAt: 1)
         }
-        if layoutIfNeeded {
-            splitView.layoutSubtreeIfNeeded()
-        }
+        if layoutIfNeeded { splitView.layoutSubtreeIfNeeded() }
         return true
     }
 
-    override func viewWillAppear() {
-        super.viewWillAppear()
-        applyInitialWidthsIfNeeded(layoutIfNeeded: true)
-    }
+    override func viewWillAppear() { super.viewWillAppear(); applyInitialWidthsIfNeeded(layoutIfNeeded: true) }
 
     override func viewDidAppear() {
         super.viewDidAppear()
@@ -335,204 +265,178 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
         if !didInstallChrome {
             didInstallChrome = true
             let toolbar = NSToolbar(identifier: "annotview.reader")
-            toolbar.delegate = self
-            toolbar.displayMode = .iconOnly
-            toolbar.allowsUserCustomization = false
-            window.toolbarStyle = .unified
-            window.toolbar = toolbar
-            window.titlebarAppearsTransparent = true
-            window.titlebarSeparatorStyle = .none
+            toolbar.delegate = self; toolbar.displayMode = .iconOnly; toolbar.allowsUserCustomization = false
+            window.toolbarStyle = .unified; window.toolbar = toolbar
+            syncInspectorToolbarItems()
+            window.titlebarAppearsTransparent = true; window.titlebarSeparatorStyle = .none
         }
         applyInitialWidthsIfNeeded(layoutIfNeeded: true)
     }
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
+        if !animatingTargetCollapsed.isEmpty {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                for item in [sidebarItem, inspectorItem] {
+                    if let target = animatingTargetCollapsed.removeValue(forKey: ObjectIdentifier(item)) {
+                        item.animator().isCollapsed = target
+                    }
+                }
+            }
+            collapsingItemIDs.removeAll()
+        }
         flushPendingWidthPersistence()
     }
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        // SwiftUI may re-pin the representable to contentLayoutRect after a
-        // toolbar change. Match Kaka: expand its host back to the full window.
-        if let host = view.superview, let contentView = view.window?.contentView,
-           host !== contentView, host.frame != contentView.bounds {
+        if let host = view.superview, let cv = view.window?.contentView, host !== cv, host.frame != cv.bounds {
             host.translatesAutoresizingMaskIntoConstraints = true
             host.autoresizingMask = [.width, .height]
-            host.frame = contentView.bounds
+            host.frame = cv.bounds
         }
-        applyInitialWidthsIfNeeded(layoutIfNeeded: false)
-        guard let height = view.window?.contentView?.safeAreaInsets.top else { return }
-        if reportedChromeHeight != height {
+        applyInitialWidthsIfNeeded()
+        if let height = view.window?.contentView?.safeAreaInsets.top, reportedChromeHeight != height {
             reportedChromeHeight = height
-            DispatchQueue.main.async { [weak self] in self?.onChromeHeightChange(height) }
+            DispatchQueue.main.async { [weak self] in if self?.view.window != nil { self?.onChromeHeightChange(height) } }
         }
         let width = splitView.bounds.width
-        if width > 0 && width < 860,
-           !sidebarItem.isCollapsed,
-           !inspectorItem.isCollapsed,
-           !didAutoCollapseForNarrowWidth {
-            didAutoCollapseForNarrowWidth = true
+        if width > 0 && width < 860, !desiredSidebarCollapsed, !desiredInspectorCollapsed, !didAutoCollapseNarrow {
+            didAutoCollapseNarrow = true
             DispatchQueue.main.async { [weak self] in
-                guard let self,
-                      self.splitView.bounds.width < 860,
-                      !self.sidebarItem.isCollapsed,
-                      !self.inspectorItem.isCollapsed else { return }
+                guard let self, self.view.window != nil, self.splitView.bounds.width < 860,
+                      !self.desiredSidebarCollapsed, !self.desiredInspectorCollapsed else { return }
                 self.onSidebarChange(false)
             }
         } else if width >= 900 {
-            didAutoCollapseForNarrowWidth = false
+            didAutoCollapseNarrow = false
         }
     }
 
     override func splitViewDidResizeSubviews(_ notification: Notification) {
-        // Skip collapsed panes (or panes mid-collapse) so pre-collapse widths stay intact.
-        // Use the pane hosting views rather than `splitView.subviews` indices because
-        // macOS floating sidebar/inspector glass layers can reorder or augment `subviews`.
-        guard view.window != nil,
-              !isApplyingInitialWidths,
-              splitView.arrangedSubviews.count == 3 else { return }
-        let sidebarWidth: Double? = (!sidebarItem.isCollapsed && !collapsingItemIDs.contains(ObjectIdentifier(sidebarItem)))
-            ? Double(sidebarHost.view.frame.width)
-            : nil
-        let inspectorWidth: Double? = (!inspectorItem.isCollapsed && !collapsingItemIDs.contains(ObjectIdentifier(inspectorItem)))
-            ? Double(inspectorHost.view.frame.width)
-            : nil
-        widthPersister.record(sidebarWidth: sidebarWidth, inspectorWidth: inspectorWidth)
+        guard view.window != nil, !isApplyingInitialWidths, splitView.arrangedSubviews.count == 3 else { return }
+        let sideW = (!sidebarItem.isCollapsed && !collapsingItemIDs.contains(ObjectIdentifier(sidebarItem))) ? Double(sidebarHost.view.frame.width) : nil
+        let inspW = (!inspectorItem.isCollapsed && !collapsingItemIDs.contains(ObjectIdentifier(inspectorItem))) ? Double(inspectorHost.view.frame.width) : nil
+        widthPersister.record(sidebarWidth: sideW, inspectorWidth: inspW)
     }
 
+    // MARK: - NSToolbarDelegate
+
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [sidebarID, .sidebarTrackingSeparator, .flexibleSpace, toolColorID, toolsID, inspectorID]
+        var items: [NSToolbarItem.Identifier] = [ToolbarID.sidebar, .sidebarTrackingSeparator, .flexibleSpace, ToolbarID.toolColor, ToolbarID.tools]
+        if !desiredInspectorCollapsed {
+            items += [.inspectorTrackingSeparator, .flexibleSpace]
+            if hasAnnotations { items.append(ToolbarID.filter) }
+        }
+        items.append(ToolbarID.inspector)
+        return items
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
+        [ToolbarID.sidebar, .sidebarTrackingSeparator, .flexibleSpace, ToolbarID.toolColor, ToolbarID.tools, .inspectorTrackingSeparator, ToolbarID.filter, ToolbarID.inspector]
     }
 
-    func toolbar(
-        _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
-        willBeInsertedIntoToolbar flag: Bool
-    ) -> NSToolbarItem? {
-        if identifier == .sidebarTrackingSeparator || identifier == .inspectorTrackingSeparator {
-            return NSTrackingSeparatorToolbarItem(
-                identifier: identifier, splitView: splitView,
-                dividerIndex: identifier == .sidebarTrackingSeparator ? 0 : 1
-            )
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if id == .sidebarTrackingSeparator || id == .inspectorTrackingSeparator {
+            let div = id == .sidebarTrackingSeparator ? 0 : 1
+            return div < splitView.arrangedSubviews.count - 1 ? NSTrackingSeparatorToolbarItem(identifier: id, splitView: splitView, dividerIndex: div) : nil
         }
-        if identifier == toolColorID {
-            let item = NSMenuToolbarItem(itemIdentifier: identifier)
-            item.isBordered = true
-            item.showsIndicator = false
-            item.label = "Annotation Color"
-            colorToolbarItem = item
-            refreshColorToolbarItem()
+        if id == ToolbarID.toolColor || id == ToolbarID.filter {
+            let item = NSMenuToolbarItem(itemIdentifier: id)
+            item.isBordered = true; item.showsIndicator = false
+            item.label = id == ToolbarID.toolColor ? "Annotation Color" : "Filter Annotations"
+            if id == ToolbarID.toolColor { colorToolbarItem = item; refreshColorToolbarItem() }
+            else { filterToolbarItem = item; configureFilterToolbarItem(item) }
             return item
         }
-        let item = NSToolbarItem(itemIdentifier: identifier)
-        item.isBordered = identifier != toolsID
-        if identifier == toolsID {
-            let host = NSHostingView(rootView: toolsRoot)
-            toolsHost = host
-            item.view = host
-            item.label = "Annotation Tool"
+        let item = NSToolbarItem(itemIdentifier: id)
+        if id == ToolbarID.tools {
+            item.isBordered = false; item.view = NSHostingView(rootView: toolsRoot); item.label = "Annotation Tool"
             return item
         }
-        let isSidebar = identifier == sidebarID
-        guard isSidebar || identifier == inspectorID else { return nil }
-        let action = ReaderToolbarAction { [weak self] in
+        let isSidebar = id == ToolbarID.sidebar
+        guard isSidebar || id == ToolbarID.inspector else { return nil }
+        let target = ClosureActionTarget { [weak self] _ in
             guard let self else { return }
-            if isSidebar {
-                self.onSidebarChange(self.sidebarItem.isCollapsed)
-            } else {
-                self.onInspectorChange(self.inspectorItem.isCollapsed)
-            }
+            if isSidebar { self.onSidebarChange(self.desiredSidebarCollapsed) } else { self.onInspectorChange(self.desiredInspectorCollapsed) }
         }
-        actions.append(action)
-        let label = isSidebar ? "Pages and Outline" : "Annotations"
-        let icon = Bundle.module.image(forResource: isSidebar ? "panel-left" : "panel-right")
-        icon?.size = NSSize(width: 18, height: 18)
-        icon?.isTemplate = true
-        item.image = icon
-        item.label = label
+        actions.append(target)
+        item.image = NSImage.bundleTemplateIcon(isSidebar ? "panel-left" : "panel-right", size: NSSize(width: 18, height: 18))
+        item.label = isSidebar ? "Pages and Outline" : "Annotations"
         item.toolTip = isSidebar ? "Show or hide pages and outline" : "Show or hide annotations inspector"
-        item.target = action
-        item.action = #selector(ReaderToolbarAction.fire)
-        item.isBordered = true
+        item.target = target; item.action = #selector(ClosureActionTarget.trigger); item.isBordered = true
         return item
     }
 
     private func refreshColorToolbarItem() {
         guard let item = colorToolbarItem else { return }
-        guard let kind = annotationTool.annotationKind else {
-            item.isHidden = true
-            return
-        }
+        guard let kind = annotationTool.annotationKind else { item.isHidden = true; return }
         item.isHidden = false
         let current = AnnotationColorMemory.shared.color(for: kind)
         item.image = Self.swatchImage(for: current, diameter: 14)
         item.toolTip = "Choose \(annotationTool.label.lowercased()) color"
-
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        colorMenuTarget.onSelect = { presetColor in
-            let alpha: CGFloat = kind == .highlight ? 0.4 : 1.0
-            let next = Annotation.Color(
-                red: presetColor.red,
-                green: presetColor.green,
-                blue: presetColor.blue,
-                alpha: alpha
-            )
-            AnnotationColorMemory.shared.set(next, for: kind)
+        let menu = NSMenu(); menu.autoenablesItems = false
+        colorMenuTarget.handler = { sender in
+            guard let c = (sender as? NSMenuItem)?.representedObject as? Annotation.Color else { return }
+            AnnotationColorMemory.shared.set(.init(red: c.red, green: c.green, blue: c.blue, alpha: kind == .highlight ? 0.4 : 1), for: kind)
         }
-        for preset in ToolbarColorMenuTarget.presets {
-            let menuItem = NSMenuItem(
-                title: preset.name,
-                action: #selector(ToolbarColorMenuTarget.select(_:)),
-                keyEquivalent: ""
-            )
-            menuItem.target = colorMenuTarget
-            menuItem.representedObject = preset.color
-            menuItem.image = Self.swatchImage(for: preset.color, diameter: 12)
-            let matches = abs(current.red - preset.color.red) < 0.02
-                && abs(current.green - preset.color.green) < 0.02
-                && abs(current.blue - preset.color.blue) < 0.02
-            menuItem.state = matches ? .on : .off
-            menu.addItem(menuItem)
+        for preset in readerColorPresets {
+            let mi = NSMenuItem(title: preset.name, action: #selector(ClosureActionTarget.fire(_:)), keyEquivalent: "")
+            mi.target = colorMenuTarget; mi.representedObject = preset.color
+            mi.image = Self.swatchImage(for: preset.color, diameter: 12)
+            let matches = abs(current.red - preset.color.red) < 0.02 && abs(current.green - preset.color.green) < 0.02 && abs(current.blue - preset.color.blue) < 0.02
+            mi.state = matches ? .on : .off
+            menu.addItem(mi)
         }
         item.menu = menu
     }
 
-    static func swatchImage(for color: Annotation.Color, diameter: CGFloat) -> NSImage {
-        let size = NSSize(width: diameter, height: diameter)
-        let image = NSImage(size: size, flipped: false) { bounds in
-            let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-            let path = NSBezierPath(ovalIn: rect)
-            NSColor(red: color.red, green: color.green, blue: color.blue, alpha: 1).setFill()
-            path.fill()
-            NSColor.labelColor.withAlphaComponent(0.22).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-            return true
-        }
-        image.isTemplate = false
-        return image
+    private func refreshFilterToolbarItem() {
+        syncInspectorToolbarItems()
+        if let item = filterToolbarItem { configureFilterToolbarItem(item) }
     }
 
-}
+    private func configureFilterToolbarItem(_ item: NSMenuToolbarItem) {
+        let hide = desiredInspectorCollapsed || !hasAnnotations
+        item.isHidden = hide
+        guard !hide else { return }
+        item.image = NSImage.bundleTemplateIcon("list-filter", size: NSSize(width: 18, height: 18))
+        item.toolTip = "Filter annotations by status (\(statusFilter?.displayName ?? "All Statuses"))"
+        filterMenuTarget.onSelect = { [weak self] in self?.onStatusFilterChange($0) }
+        item.menu = AnnotationStatusMenu.make(selection: statusFilter, includeAll: true, target: filterMenuTarget)
+    }
 
-private final class ToolbarColorMenuTarget: NSObject {
-    static let presets: [(name: String, color: Annotation.Color)] = [
-        ("Yellow", Annotation.Color(red: 1, green: 0.819611, blue: 0, alpha: 1)),
-        ("Green", Annotation.Color(red: 0.243, green: 0.725, blue: 0.353, alpha: 1)),
-        ("Red", Annotation.Color(red: 0.972549, green: 0.392151, blue: 0.392151, alpha: 1)),
-        ("Purple", Annotation.Color(red: 0.588242, green: 0.262741, blue: 0.988235, alpha: 1)),
-        ("Blue", Annotation.Color(red: 0.0, green: 0.478, blue: 1.0, alpha: 1)),
-    ]
+    private func syncInspectorToolbarItems() {
+        guard !isSyncingToolbar, let toolbar = view.window?.toolbar else { return }
+        isSyncingToolbar = true; defer { isSyncingToolbar = false }
+        let desired = toolbarDefaultItemIdentifiers(toolbar)
+        let managed: Set<NSToolbarItem.Identifier> = [.inspectorTrackingSeparator, ToolbarID.filter]
 
-    var onSelect: ((Annotation.Color) -> Void)?
+        // Remove inspector-managed items and any trailing flexibleSpace after the separator when collapsing
+        for idx in toolbar.items.indices.reversed() {
+            let id = toolbar.items[idx].itemIdentifier
+            let isInspectorFlex = id == .flexibleSpace && idx > 0 && toolbar.items[idx - 1].itemIdentifier == .inspectorTrackingSeparator
+            if (managed.contains(id) && !desired.contains(id)) || (desiredInspectorCollapsed && isInspectorFlex) {
+                toolbar.removeItem(at: idx)
+                if id == ToolbarID.filter { filterToolbarItem = nil; filterMenuTarget.onSelect = nil }
+            }
+        }
+        // Insert any missing desired items at their target position
+        for (idx, id) in desired.enumerated() where idx < toolbar.items.count ? toolbar.items[idx].itemIdentifier != id : true {
+            if id == .flexibleSpace && idx < toolbar.items.count && toolbar.items[idx].itemIdentifier == .flexibleSpace { continue }
+            toolbar.insertItem(withItemIdentifier: id, at: min(idx, toolbar.items.count))
+        }
+    }
 
-    @objc func select(_ sender: NSMenuItem) {
-        guard let color = sender.representedObject as? Annotation.Color else { return }
-        onSelect?(color)
+    static func swatchImage(for color: Annotation.Color, diameter: CGFloat) -> NSImage {
+        let img = NSImage(size: NSSize(width: diameter, height: diameter), flipped: false) { bounds in
+            let path = NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5))
+            NSColor(red: color.red, green: color.green, blue: color.blue, alpha: 1).setFill(); path.fill()
+            NSColor.labelColor.withAlphaComponent(0.22).setStroke(); path.lineWidth = 1; path.stroke()
+            return true
+        }
+        img.isTemplate = false
+        return img
     }
 }

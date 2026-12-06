@@ -475,12 +475,29 @@ struct PerformanceBenchmarkTests {
         let hitElapsed = Self.ms(hitStart.duration(to: clock.now))
         #expect(hits > 0)
 
+        let spatialIndex = AnnotationSpatialIndex(annotations: annotations)
+        let spatialStart = clock.now
+        var spatialHits = 0
+        for pt in probePoints {
+            if spatialIndex.hitTest(pt, in: annotations) != nil {
+                spatialHits += 1
+            }
+        }
+        let spatialElapsed = Self.ms(spatialStart.duration(to: clock.now))
+        #expect(spatialHits == hits)
+        for pt in probePoints {
+            let expectedID = annotations.last(where: { AnnotationOverlayRenderer.contains(pt, in: $0) })?.id
+            let indexedID = spatialIndex.hitTest(pt, in: annotations)?.id
+            #expect(indexedID == expectedID)
+        }
+
         print(
             String(
-                format: "[BENCH] 3_OverlayDraw(100a x 100f): total=%.2fms (%.3fms/frame) | 3_HitTest(100a x 1000pts): %.2fms",
+                format: "[BENCH] 3_OverlayDraw(100a x 100f): total=%.2fms (%.3fms/frame) | 3_HitTest(linear)=%.2fms | 3_HitTest(spatial)=%.2fms",
                 renderElapsed,
                 renderElapsed / 100.0,
-                hitElapsed
+                hitElapsed,
+                spatialElapsed
             )
         )
     }
@@ -587,5 +604,50 @@ struct PerformanceBenchmarkTests {
             samples.append(Self.ms(t0.duration(to: t1)))
         }
         print(String(format: "[BENCH] 6_DocumentOpen(200p/600a): median=%.2fms", Self.median(samples)))
+    }
+
+    // MARK: - 7. Memory-Mapped Large PDF Store Footprint (50MB / 200 pages / 1000 annotations)
+
+    private static func currentPhysFootprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kerr = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        return kerr == KERN_SUCCESS ? info.phys_footprint : 0
+    }
+
+    @Test
+    func benchMappedStoreFootprint50MB() throws {
+        let fixture = try SyntheticPDFFixture.makeTempPDFURL(
+            name: "50mb-mmap",
+            pageCount: 200,
+            annotationsPerPage: 5,
+            paddingBytes: 50 * 1_024 * 1_024
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+        let before = Self.currentPhysFootprintBytes()
+        let clock = ContinuousClock()
+        let t0 = clock.now
+        let store = try PDFDocumentStore(url: fixture.fileURL)
+        let parser = SwiftPDFAnnotationParser()
+        let annots = parser.parseAnnotations(in: store)
+        let elapsed = Self.ms(t0.duration(to: clock.now))
+        let after = Self.currentPhysFootprintBytes()
+
+        #expect(annots.count == 1_000)
+        let deltaMB = Double(after > before ? after - before : 0) / (1_024.0 * 1_024.0)
+        // A 50 MB PDF opened via mmap must NOT copy the 50 MB blob into dirty heap RAM.
+        #expect(deltaMB < 20.0)
+        print(
+            String(
+                format: "[BENCH] 7_MappedStore50MB(200p/1000a): time=%.2fms | phys_footprint_delta=%.2fMB",
+                elapsed,
+                deltaMB
+            )
+        )
     }
 }

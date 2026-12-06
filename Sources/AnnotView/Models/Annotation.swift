@@ -1,63 +1,43 @@
 import CoreGraphics
 import Foundation
 
-/// Engine-neutral annotation data. Coordinates are normalized to PDF page space.
+/// Engine-neutral annotation data normalized to PDF page space.
 struct Annotation: Identifiable, Hashable, Sendable {
     enum Kind: String, CaseIterable, Sendable {
-        case highlight
-        case underline
-        case strikeout
-        case note
-        case ink
-        case caret
-    }
+        case highlight, underline, strikeout, note, ink, caret
 
-    /// Acrobat-compatible values stored as `/StateModel` and `/State`.
-    enum Status: String, CaseIterable, Sendable {
-        case none
-        case accepted
-        case rejected
-        case cancelled
-        case completed
-        case marked
-        case unmarked
-
-        /// Acrobat's commonly exposed review workflow. Marked/Unmarked belong
-        /// to a separate PDF state model and remain parser-only compatibility.
-        static let selectableCases: [Status] = [
-            .none, .accepted, .rejected, .cancelled, .completed
-        ]
-
-        var stateModel: String {
-            switch self {
-            case .marked, .unmarked: "Marked"
-            default: "Review"
-            }
-        }
-
-        var pdfStateName: String {
-            switch self {
-            case .none: "None"
-            case .accepted: "Accepted"
-            case .rejected: "Rejected"
-            case .cancelled: "Cancelled"
-            case .completed: "Completed"
-            case .marked: "Marked"
-            case .unmarked: "Unmarked"
-            }
-        }
+        var isMarkup: Bool { self == .highlight || self == .underline || self == .strikeout }
 
         var displayName: String {
             switch self {
-            case .none: "Pending"
-            case .accepted: "Accepted"
-            case .rejected: "Rejected"
-            case .cancelled: "Cancelled"
-            case .completed: "Completed"
-            case .marked: "Marked"
-            case .unmarked: "Unmarked"
+            case .highlight: "Highlight"
+            case .underline: "Underline"
+            case .strikeout: "Strikethrough"
+            case .note: "Note"
+            case .ink: "Ink"
+            case .caret: "Insertion"
             }
         }
+
+        var iconName: String {
+            switch self {
+            case .highlight: "highlighter"
+            case .underline: "underline"
+            case .strikeout: "strikethrough"
+            case .note: "message-square-text"
+            case .ink: "pencil"
+            case .caret: "text-cursor-input"
+            }
+        }
+    }
+
+    enum Status: String, CaseIterable, Sendable {
+        case none, accepted, rejected, cancelled, completed, marked, unmarked
+
+        static let selectableCases: [Status] = [.none, .accepted, .rejected, .cancelled, .completed]
+        var stateModel: String { (self == .marked || self == .unmarked) ? "Marked" : "Review" }
+        var pdfStateName: String { rawValue.capitalized }
+        var displayName: String { self == .none ? "Pending" : pdfStateName }
 
         var help: String {
             switch self {
@@ -71,7 +51,6 @@ struct Annotation: Identifiable, Hashable, Sendable {
             }
         }
 
-        /// Lucide asset names, matching the toolbar icon catalog.
         var iconName: String {
             switch self {
             case .none: "circle"
@@ -85,103 +64,106 @@ struct Annotation: Identifiable, Hashable, Sendable {
     }
 
     struct Color: Hashable, Sendable {
-        var red: CGFloat
-        var green: CGFloat
-        var blue: CGFloat
-        var alpha: CGFloat
-
+        var red, green, blue, alpha: CGFloat
         static let yellow = Color(red: 1, green: 0.819608, blue: 0, alpha: 0.35)
         static let green = Color(red: 0.243, green: 0.725, blue: 0.353, alpha: 1)
         static let red = Color(red: 0.9, green: 0.15, blue: 0.12, alpha: 0.9)
     }
 
     var id: UUID
-    /// Stable PDF object identifier supplied by the annotation engine.
-    var sourceID: String?
-    /// Source identifier of the parent annotation for Acrobat reply comments.
-    var inReplyToSourceID: String?
-    /// PDF object that owns Acrobat's state fields. Replacement edits use their Caret parent.
-    var statusTargetSourceID: String?
+    var sourceID, inReplyToSourceID, statusTargetSourceID: String?
     var kind: Kind
     var pageIndex: Int
     var bounds: CGRect
-    var quadPoints: [CGPoint]
-    /// Freehand ink strokes parsed from PDF `/InkList` (each inner array is a polyline in page space).
-    var inkStrokes: [[CGPoint]]
-    /// Stroke width for ink annotations (parsed from `/BS /W` or `/Border`, defaults to 1.5pt).
-    var strokeWidth: CGFloat
-    var contents: String?
-    /// Text covered by the annotation's quad points, extracted for display.
-    var markedText: String?
-    var author: String?
+    var quadPoints: [CGPoint] { didSet { cachedQuadBounds = Self.computeQuadBounds(quadPoints) } }
+    var inkStrokes: [[CGPoint]] { didSet { cachedInkBounds = Self.computeInkBounds(inkStrokes, strokeWidth: strokeWidth) } }
+    var strokeWidth: CGFloat { didSet { if !inkStrokes.isEmpty { cachedInkBounds = Self.computeInkBounds(inkStrokes, strokeWidth: strokeWidth) } } }
+    private(set) var cachedQuadBounds: CGRect?
+    private(set) var cachedInkBounds: CGRect?
+    var contents, markedText, author: String?
     var createdDate: Date?
     var color: Color
     var status: Status
 
+    var hasCommentText: Bool { contents?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
+
     init(
-        id: UUID = UUID(),
-        sourceID: String? = nil,
-        inReplyToSourceID: String? = nil,
-        statusTargetSourceID: String? = nil,
-        kind: Kind,
-        pageIndex: Int,
-        bounds: CGRect,
-        quadPoints: [CGPoint] = [],
-        inkStrokes: [[CGPoint]] = [],
-        strokeWidth: CGFloat = 1.5,
-        contents: String? = nil,
-        markedText: String? = nil,
-        author: String? = nil,
-        createdDate: Date? = nil,
-        color: Color = .yellow,
-        status: Status = .none
+        id: UUID = UUID(), sourceID: String? = nil, inReplyToSourceID: String? = nil, statusTargetSourceID: String? = nil,
+        kind: Kind, pageIndex: Int, bounds: CGRect, quadPoints: [CGPoint] = [], inkStrokes: [[CGPoint]] = [],
+        strokeWidth: CGFloat = 1.5, contents: String? = nil, markedText: String? = nil, author: String? = nil,
+        createdDate: Date? = nil, color: Color = .yellow, status: Status = .none
     ) {
-        self.id = id
-        self.sourceID = sourceID
-        self.inReplyToSourceID = inReplyToSourceID
-        self.statusTargetSourceID = statusTargetSourceID ?? sourceID
-        self.kind = kind
-        self.pageIndex = pageIndex
-        self.bounds = bounds
-        self.quadPoints = quadPoints
-        self.inkStrokes = inkStrokes
-        self.strokeWidth = strokeWidth
-        self.contents = contents
-        self.markedText = markedText
-        self.author = author
-        self.createdDate = createdDate
-        self.color = color
-        self.status = status
+        self.id = id; self.sourceID = sourceID; self.inReplyToSourceID = inReplyToSourceID
+        self.statusTargetSourceID = statusTargetSourceID ?? sourceID; self.kind = kind; self.pageIndex = pageIndex
+        self.bounds = bounds; self.quadPoints = quadPoints; self.inkStrokes = inkStrokes; self.strokeWidth = strokeWidth
+        self.cachedQuadBounds = Self.computeQuadBounds(quadPoints)
+        self.cachedInkBounds = Self.computeInkBounds(inkStrokes, strokeWidth: strokeWidth)
+        self.contents = contents; self.markedText = markedText; self.author = author; self.createdDate = createdDate
+        self.color = color; self.status = status
     }
-}
 
-extension Annotation {
-    var hasCommentText: Bool {
-        contents?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-    }
-}
-
-extension Annotation.Kind {
-    var displayName: String {
-        switch self {
-        case .highlight: "Highlight"
-        case .underline: "Underline"
-        case .strikeout: "Strikethrough"
-        case .note: "Note"
-        case .ink: "Ink"
-        case .caret: "Insertion"
+    private static func boundingBox<S: Sequence>(of points: S) -> CGRect? where S.Element == CGPoint {
+        var minX = CGFloat.greatestFiniteMagnitude, minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
+        var found = false
+        for p in points {
+            found = true
+            if p.x < minX { minX = p.x }; if p.y < minY { minY = p.y }
+            if p.x > maxX { maxX = p.x }; if p.y > maxY { maxY = p.y }
         }
+        guard found, minX.isFinite, minY.isFinite, maxX.isFinite, maxY.isFinite else { return nil }
+        return CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
     }
 
-    /// Lucide asset names, matching the toolbar icon catalog.
-    var iconName: String {
-        switch self {
-        case .highlight: "highlighter"
-        case .underline: "underline"
-        case .strikeout: "strikethrough"
-        case .note: "message-square-text"
-        case .ink: "pencil"
-        case .caret: "text-cursor-input"
+    static func computeQuadBounds(_ points: [CGPoint]) -> CGRect? {
+        let count = (points.count / 4) * 4
+        return count >= 4 ? boundingBox(of: points.prefix(count)) : nil
+    }
+
+    static func computeInkBounds(_ strokes: [[CGPoint]], strokeWidth: CGFloat) -> CGRect? {
+        guard !strokes.isEmpty, let box = boundingBox(of: strokes.joined()) else { return nil }
+        let pad = max(0.75, strokeWidth * 0.5)
+        return box.insetBy(dx: -pad, dy: -pad)
+    }
+}
+
+// MARK: - Threading, Outline & Presentation Policy
+
+struct AnnotationThread: Identifiable, Equatable {
+    var id: UUID { root.id }
+    let root: Annotation
+    let replies: [Annotation]
+}
+
+enum AnnotationThreading {
+    static func group(_ annotations: [Annotation]) -> [AnnotationThread] {
+        let knownIDs = Set(annotations.compactMap(\.sourceID))
+        let repliesByParent = Dictionary(grouping: annotations.filter { $0.inReplyToSourceID != nil }) { $0.inReplyToSourceID! }
+        return annotations
+            .filter { $0.inReplyToSourceID.map { !knownIDs.contains($0) } ?? true }
+            .map { AnnotationThread(root: $0, replies: $0.sourceID.flatMap { repliesByParent[$0] } ?? []) }
+    }
+}
+
+struct DocumentOutlineItem: Identifiable, Hashable, Sendable {
+    let id = UUID()
+    let title: String
+    let pageIndex: Int?
+    let children: [DocumentOutlineItem]
+    var childItems: [DocumentOutlineItem]? { children.isEmpty ? nil : children }
+}
+
+enum AnnotationPresentationRequest: Sendable { case hover, documentClick, sidebarNavigation, explicitEdit }
+enum AnnotationPresentationContext: Equatable, Sendable { case none, transientPreview, pinnedPreview, editor }
+enum AnnotationPresentationAction: Equatable, Sendable { case ignore, dismiss, preview(pinned: Bool), editor }
+
+enum AnnotationPresentationPolicy {
+    static func action(for a: Annotation, request: AnnotationPresentationRequest, context: AnnotationPresentationContext = .none) -> AnnotationPresentationAction {
+        switch request {
+        case .hover: (context == .pinnedPreview || context == .editor || !a.hasCommentText) ? .ignore : .preview(pinned: false)
+        case .documentClick: a.hasCommentText ? .preview(pinned: true) : .editor
+        case .sidebarNavigation: a.hasCommentText ? .preview(pinned: true) : .dismiss
+        case .explicitEdit: .editor
         }
     }
 }

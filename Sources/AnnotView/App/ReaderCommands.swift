@@ -9,32 +9,27 @@ struct ReaderCommands: Commands {
     var appearanceSettings: AppearanceSettings
     var firstResponderUndo: FirstResponderUndoState
 
+    private var hasEmptyActiveWindow: Bool { AnnotViewApplicationModel.shared.activeDocument != nil && documentManager.document == nil }
+    private var canMutate: Bool { documentManager.document != nil && !documentManager.isSavingAnnotation && documentManager.updatingAnnotationIDs.isEmpty }
+    private var selectedDeletableAnnotations: [Annotation] {
+        guard !documentManager.selectedAnnotationIDs.isEmpty else { return [] }
+        return documentManager.annotations.filter { documentManager.selectedAnnotationIDs.contains($0.id) && $0.sourceID != nil }
+    }
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("Open PDF…") {
-                if AnnotViewApplicationModel.shared.activeDocument != nil,
-                   documentManager.document == nil {
-                    documentManager.requestOpenPanel()
-                } else {
-                    NSDocumentController.shared.openDocument(nil)
-                }
+                if hasEmptyActiveWindow { documentManager.requestOpenPanel() }
+                else { NSDocumentController.shared.openDocument(nil) }
             }
             .keyboardShortcut("o", modifiers: .command)
 
             Menu("Open Recent") {
                 ForEach(documentManager.recentDocuments, id: \.self) { url in
                     Button(url.lastPathComponent) {
-                        if let existing = NSDocumentController.shared.document(for: url) {
-                            existing.showWindows()
-                        } else if AnnotViewApplicationModel.shared.activeDocument != nil,
-                                  documentManager.document == nil {
-                            Task { await documentManager.open(url: url) }
-                        } else {
-                            NSDocumentController.shared.openDocument(
-                                withContentsOf: url,
-                                display: true
-                            ) { _, _, _ in }
-                        }
+                        if let existing = NSDocumentController.shared.document(for: url) { existing.showWindows() }
+                        else if hasEmptyActiveWindow { Task { await documentManager.open(url: url) } }
+                        else { NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, _ in } }
                     }
                     .help(url.deletingLastPathComponent().path)
                 }
@@ -46,85 +41,41 @@ struct ReaderCommands: Commands {
 
         CommandGroup(after: .toolbar) {
             Divider()
-            Button(chromeState.thumbnailSidebarIsPresented ? "Hide Sidebar" : "Show Sidebar") {
-                Self.toggleSidebar(in: chromeState)
-            }
-            .keyboardShortcut("s", modifiers: [.control, .command])
-
-            Button(chromeState.inspectorIsPresented ? "Hide Annotations" : "Show Annotations") {
-                Self.toggleInspector(in: chromeState)
-            }
-            .keyboardShortcut("i", modifiers: [.option, .command])
-
+            Button(chromeState.thumbnailSidebarIsPresented ? "Hide Sidebar" : "Show Sidebar") { Self.toggleSidebar(in: chromeState) }
+                .keyboardShortcut("s", modifiers: [.control, .command])
+            Button(chromeState.inspectorIsPresented ? "Hide Annotations" : "Show Annotations") { Self.toggleInspector(in: chromeState) }
+                .keyboardShortcut("i", modifiers: [.option, .command])
             Divider()
-
-            Button("Zoom In") { documentManager.requestZoom(.inwards) }
-                .keyboardShortcut("+", modifiers: .command)
-                .disabled(documentManager.document == nil)
-            Button("Zoom Out") { documentManager.requestZoom(.outwards) }
-                .keyboardShortcut("-", modifiers: .command)
-                .disabled(documentManager.document == nil)
-            Button("Actual Size") { documentManager.requestZoom(.actualSize) }
-                .keyboardShortcut("0", modifiers: .command)
-                .disabled(documentManager.document == nil)
-            Button("Zoom to Fit") { documentManager.requestZoom(.fitPage) }
-                .keyboardShortcut("9", modifiers: .command)
-                .disabled(documentManager.document == nil)
+            zoomButton("Zoom In", .inwards, key: "+")
+            zoomButton("Zoom Out", .outwards, key: "-")
+            zoomButton("Actual Size", .actualSize, key: "0")
+            zoomButton("Zoom to Fit", .fitPage, key: "9")
         }
 
         CommandGroup(after: .appInfo) {
-            Button("Check for Updates…") { updater.checkForUpdates() }
-                .disabled(!updater.canCheckForUpdates)
+            Button("Check for Updates…") { updater.checkForUpdates() }.disabled(!updater.canCheckForUpdates)
         }
 
         CommandMenu("Navigate") {
-            Button("Find…") { chromeState.presentSearch() }
-                .keyboardShortcut("f", modifiers: .command)
-                .disabled(documentManager.document == nil)
-            Button("Find Next") { documentManager.selectNextSearchResult() }
-                .keyboardShortcut("g", modifiers: .command)
-                .disabled(searchController.results.isEmpty)
-            Button("Find Previous") { documentManager.selectPreviousSearchResult() }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
-                .disabled(searchController.results.isEmpty)
+            Button("Find…") { chromeState.presentSearch() }.keyboardShortcut("f", modifiers: .command).disabled(documentManager.document == nil)
+            Button("Find Next") { documentManager.selectNextSearchResult() }.keyboardShortcut("g", modifiers: .command).disabled(searchController.results.isEmpty)
+            Button("Find Previous") { documentManager.selectPreviousSearchResult() }.keyboardShortcut("g", modifiers: [.command, .shift]).disabled(searchController.results.isEmpty)
             Divider()
-            Button("Next Pending Annotation") { documentManager.goToNextPendingAnnotation() }
-                .keyboardShortcut("]", modifiers: .command)
-                .disabled(!documentManager.hasPendingAnnotations)
-            Button("Previous Pending Annotation") { documentManager.goToPreviousPendingAnnotation() }
-                .keyboardShortcut("[", modifiers: .command)
-                .disabled(!documentManager.hasPendingAnnotations)
+            Button("Next Pending Annotation") { documentManager.goToNextPendingAnnotation() }.keyboardShortcut("]", modifiers: .command).disabled(!documentManager.hasPendingAnnotations)
+            Button("Previous Pending Annotation") { documentManager.goToPreviousPendingAnnotation() }.keyboardShortcut("[", modifiers: .command).disabled(!documentManager.hasPendingAnnotations)
         }
 
         CommandMenu("Annotate") {
-            Picker("Tool", selection: $chromeState.annotationTool.animation()) {
-                ForEach(AnnotationTool.allCases, id: \.self) { tool in
-                    Text(tool.label).tag(tool)
-                }
+            Picker("Tool", selection: $chromeState.annotationTool.animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: ReaderMotion.systemReduceMotion))) {
+                ForEach(AnnotationTool.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .pickerStyle(.inline)
             .disabled(documentManager.document == nil)
 
             Divider()
-
-            Button("Highlight Selected Text") {
-                Self.sendToActivePDFView(#selector(AnnotationPDFView.applyHighlightToSelection(_:)))
-            }
-            .keyboardShortcut("h", modifiers: [.control, .command])
-            .disabled(!canApplyMarkup)
-
-            Button("Underline Selected Text") {
-                Self.sendToActivePDFView(#selector(AnnotationPDFView.applyUnderlineToSelection(_:)))
-            }
-            .keyboardShortcut("u", modifiers: [.control, .command])
-            .disabled(!canApplyMarkup)
-
-            Button("Strikethrough Selected Text") {
-                Self.sendToActivePDFView(#selector(AnnotationPDFView.applyStrikethroughToSelection(_:)))
-            }
-            .keyboardShortcut("x", modifiers: [.control, .command])
-            .disabled(!canApplyMarkup)
-
+            markupButton("Highlight Selected Text", #selector(AnnotationPDFView.applyHighlightToSelection(_:)), key: "h")
+            markupButton("Underline Selected Text", #selector(AnnotationPDFView.applyUnderlineToSelection(_:)), key: "u")
+            markupButton("Strikethrough Selected Text", #selector(AnnotationPDFView.applyStrikethroughToSelection(_:)), key: "x")
             Divider()
 
             Button(selectedDeletableAnnotations.count > 1 ? "Delete Selected Annotations" : "Delete Selected Annotation") {
@@ -132,103 +83,49 @@ struct ReaderCommands: Commands {
                 let targets = selectedDeletableAnnotations
                 guard !targets.isEmpty else { return }
                 Task {
-                    guard await AnnotationDeleteConfirmation.confirm(
-                        count: targets.count,
-                        from: NSApp.keyWindow ?? NSApp.mainWindow
-                    ) else { return }
+                    guard await AnnotationDeleteConfirmation.confirm(count: targets.count, from: NSApp.keyWindow ?? NSApp.mainWindow) else { return }
                     await documentManager.deleteAnnotations(targets)
                 }
             }
             .keyboardShortcut(.delete, modifiers: [])
-            .disabled(!canDeleteSelectedAnnotations)
+            .disabled(!canMutate || firstResponderUndo.isEditingText || selectedDeletableAnnotations.isEmpty)
         }
 
         CommandGroup(after: .help) {
             Button("Copy Debug Info") {
-                AppDiagnostics.copy(
-                    documentManager: documentManager,
-                    appearance: appearanceSettings.appearance,
-                    updater: updater
-                )
+                AppDiagnostics.copy(documentManager: documentManager, appearance: appearanceSettings.appearance, updater: updater)
             }
         }
     }
 
-    private var canApplyMarkup: Bool {
-        documentManager.document != nil
-            && chromeState.hasMarkupSelection
-            && !documentManager.isSavingAnnotation
-            && documentManager.updatingAnnotationIDs.isEmpty
+    private func zoomButton(_ title: String, _ action: PDFDocumentManager.ZoomAction, key: KeyEquivalent) -> some View {
+        Button(title) { documentManager.requestZoom(action) }.keyboardShortcut(key, modifiers: .command).disabled(documentManager.document == nil)
     }
 
-    private var selectedDeletableAnnotations: [Annotation] {
-        guard !documentManager.selectedAnnotationIDs.isEmpty else { return [] }
-        return documentManager.annotations.filter {
-            documentManager.selectedAnnotationIDs.contains($0.id) && $0.sourceID != nil
-        }
+    private func markupButton(_ title: String, _ selector: Selector, key: KeyEquivalent) -> some View {
+        Button(title) { Self.sendToActivePDFView(selector) }
+            .keyboardShortcut(key, modifiers: [.control, .command])
+            .disabled(!canMutate || !chromeState.hasMarkupSelection)
     }
 
-    private var canDeleteSelectedAnnotations: Bool {
-        documentManager.document != nil
-            && !firstResponderUndo.isEditingText
-            && !selectedDeletableAnnotations.isEmpty
-            && !documentManager.isSavingAnnotation
-            && documentManager.updatingAnnotationIDs.isEmpty
+    @MainActor static func toggleSidebar(in chromeState: ReaderChromeState, reduceMotion: Bool = ReaderMotion.systemReduceMotion) {
+        _ = reduceMotion; chromeState.thumbnailSidebarIsPresented.toggle()
     }
 
-    @MainActor
-    static func toggleSidebar(
-        in chromeState: ReaderChromeState,
-        reduceMotion: Bool = ReaderMotion.systemReduceMotion
-    ) {
-        _ = reduceMotion
-        chromeState.thumbnailSidebarIsPresented.toggle()
+    @MainActor static func toggleInspector(in chromeState: ReaderChromeState, reduceMotion: Bool = ReaderMotion.systemReduceMotion) {
+        _ = reduceMotion; chromeState.inspectorIsPresented.toggle()
     }
 
-    @MainActor
-    static func toggleInspector(
-        in chromeState: ReaderChromeState,
-        reduceMotion: Bool = ReaderMotion.systemReduceMotion
-    ) {
-        _ = reduceMotion
-        chromeState.inspectorIsPresented.toggle()
+    @MainActor static func sendToActivePDFView(_ action: Selector) {
+        NSApp.sendAction(action, to: activePDFView(), from: nil)
     }
 
-    @MainActor
-    static func sendToActivePDFView(_ action: Selector) {
-        if let pdfView = activePDFView() {
-            NSApp.sendAction(action, to: pdfView, from: nil)
-        } else {
-            NSApp.sendAction(action, to: nil, from: nil)
-        }
+    @MainActor static func activePDFView(in window: NSWindow? = nil) -> AnnotationPDFView? {
+        let windows = window.map { [$0] } ?? [NSApp?.keyWindow, NSApp?.mainWindow].compactMap { $0 }
+        return windows.lazy.compactMap { $0.contentView.flatMap(findPDFView) }.first
     }
 
-    @MainActor
-    static func activePDFView(in window: NSWindow? = nil) -> AnnotationPDFView? {
-        if let window {
-            guard let root = window.contentView else { return nil }
-            return findPDFView(in: root)
-        }
-        if let keyRoot = NSApp?.keyWindow?.contentView,
-           let match = findPDFView(in: keyRoot) {
-            return match
-        }
-        if let mainRoot = NSApp?.mainWindow?.contentView {
-            return findPDFView(in: mainRoot)
-        }
-        return nil
-    }
-
-    @MainActor
-    private static func findPDFView(in view: NSView) -> AnnotationPDFView? {
-        if let pdfView = view as? AnnotationPDFView {
-            return pdfView
-        }
-        for subview in view.subviews {
-            if let match = findPDFView(in: subview) {
-                return match
-            }
-        }
-        return nil
+    @MainActor private static func findPDFView(in view: NSView) -> AnnotationPDFView? {
+        (view as? AnnotationPDFView) ?? view.subviews.lazy.compactMap(findPDFView).first
     }
 }

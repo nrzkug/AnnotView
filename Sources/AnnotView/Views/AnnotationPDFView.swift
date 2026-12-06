@@ -2,75 +2,31 @@ import AppKit
 import PDFKit
 import QuartzCore
 
-/// Weak trampoline for `CADisplayLink` so `AnnotationPDFView` is never retained
-/// by an active display link.
-@MainActor
-private final class DisplayLinkProxy: NSObject {
-    private let handler: @MainActor (CFTimeInterval) -> Void
-
-    init(handler: @escaping @MainActor (CFTimeInterval) -> Void) {
-        self.handler = handler
-    }
-
-    @objc func tick(_ link: CADisplayLink) {
-        let timestamp = link.targetTimestamp > 0 ? link.targetTimestamp : CACurrentMediaTime()
-        handler(timestamp)
-    }
+private extension NSEdgeInsets {
+    var isZero: Bool { top == 0 && left == 0 && bottom == 0 && right == 0 }
 }
 
 /// PDFKit draws only page content; this subclass paints engine-neutral annotations on top.
 final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvider {
+    private struct DragState {
+        var annotation: Annotation
+        let page: PDFPage
+        let startViewPoint: CGPoint
+        let startBounds: CGRect
+        var didMove = false
+    }
+
     /// Inset the scrollable document, never the PDF viewport: page content and
     /// the overlay scroller can extend behind the floating window controls.
     var topContentInset: CGFloat = 0 {
-        didSet {
-            if oldValue != topContentInset { applyReaderContentInsets() }
-        }
-    }
-
-    override func layout() {
-        super.layout()
-        applyReaderContentInsets()
-    }
-
-    func applyReaderContentInsets() {
-        guard let scrollView = documentView?.enclosingScrollView else { return }
-        scrollView.automaticallyAdjustsContentInsets = false
-        if scrollView.contentInsets.top != topContentInset {
-            var insets = scrollView.contentInsets
-            insets.top = topContentInset
-            scrollView.contentInsets = insets
-        }
-        scrollView.scrollerStyle = .overlay
-        // Keep the overlay track full-height while only the document content
-        // is inset beneath the floating toolbar.
-        scrollView.scrollerInsets = NSEdgeInsets(top: -topContentInset, left: 0, bottom: 0, right: 0)
-    }
-
-    func isWindowDragPoint(_ point: NSPoint) -> Bool {
-        guard topContentInset > 0, bounds.contains(point) else { return false }
-        let distanceFromTop = isFlipped ? point.y - bounds.minY : bounds.maxY - point.y
-        guard distanceFromTop < topContentInset else { return false }
-        // The full-height overlay scroller remains interactive in this band.
-        if let scroller = documentView?.enclosingScrollView?.verticalScroller,
-           !scroller.isHidden,
-           convert(scroller.bounds, from: scroller).contains(point) { return false }
-        return true
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        let localPoint = convert(point, from: superview)
-        if isWindowDragPoint(localPoint) { return self }
-        return super.hitTest(point)
+        didSet { if oldValue != topContentInset { applyReaderContentInsets() } }
     }
 
     var annotationTool: AnnotationTool = .selection {
         didSet {
             guard oldValue != annotationTool else { return }
             window?.invalidateCursorRects(for: self)
-            if let kind = annotationTool.markupKind {
-                createMarkupFromActiveSelection(kind: kind)
-            }
+            if let kind = annotationTool.markupKind { createMarkupFromActiveSelection(kind: kind) }
         }
     }
     var onCreateMarkupRequest: (@MainActor (Annotation.Kind, PDFMarkupSelection) -> Void)?
@@ -82,6 +38,7 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     var onDeleteAnnotation: (@MainActor (Annotation) async -> Bool)?
     var onSelectAnnotationRequest: (@MainActor (UUID) -> Void)?
     var onDeselectAnnotationRequest: (@MainActor () -> Void)?
+
     var lastAnnotationNavigationID = 0
     var lastSearchNavigationID = 0
     var lastSearchResultsRevision = 0
@@ -90,152 +47,141 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     var lastAnnotationsRevision: Int?
     var lastZoomRequestID = 0
     var lastPageNavigationID = 0
+
     private var suppressesMarkupOnMouseUp = false
     private var contextMenuAnnotation: Annotation?
     private var contextMenuPagePoint: PDFPagePoint?
     private let contextMenuStatusTarget = AnnotationStatusMenuTarget()
     private var mouseTrackingArea: NSTrackingArea?
     private weak var observedClipView: NSClipView?
-    private var scrollObserver: NSObjectProtocol?
-    private var liveScrollObserver: NSObjectProtocol?
-    private var endLiveScrollObserver: NSObjectProtocol?
+    private var scrollObservers: [NSObjectProtocol] = []
     private var lastTextProbe: (pageID: ObjectIdentifier, pagePoint: CGPoint, isOverText: Bool, timestamp: CFTimeInterval)?
-    private var dragState: (annotation: Annotation, page: PDFPage, startViewPoint: CGPoint, startBounds: CGRect, didMove: Bool)?
+    private var dragState: DragState?
     private var pendingMarkupClick: (annotation: Annotation, page: PDFPage, startViewPoint: CGPoint)?
     private var didReceiveMouseUpForMarkupClick = false
-    /// Click/drag discrimination in view-space points. Measuring in page
-    /// coordinates would shrink the threshold as the document zooms out and
-    /// swallow ordinary clicks as annotation moves.
     private static let annotationDragThreshold: CGFloat = 4
     private static let zoomStepMultiplier: CGFloat = 1.25
+    private static let disallowedKeyModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
     private let pageOverlayViews = NSHashTable<AnnotationPageOverlayView>.weakObjects()
+    private var hitIndexByPage: [Int: AnnotationSpatialIndex] = [:]
 
     // MARK: - Smooth Viewport Glide & Zoom State
 
-    /// Optional test override for `ReaderMotion.systemReduceMotion`.
     var reduceMotionOverride: Bool?
-    var isReduceMotionEnabled: Bool {
-        reduceMotionOverride ?? ReaderMotion.systemReduceMotion
-    }
-
-    /// Called once a programmatic viewport glide settles at its target.
+    var isReduceMotionEnabled: Bool { reduceMotionOverride ?? ReaderMotion.systemReduceMotion }
     var onViewportGlideSettled: (@MainActor () -> Void)?
-    /// Called when an active programmatic viewport glide is cancelled before settling.
     var onViewportGlideCancelled: (@MainActor () -> Void)?
 
     private var viewportGlide: CriticallyDampedGlide?
     private var viewportGlideStartTime: CFTimeInterval = 0
     private var viewportGlideCompletion: (@MainActor () -> Void)?
-    private var viewportGlideDisplayLink: CADisplayLink?
-    private var viewportGlideFallbackTimer: Timer?
-
+    private let viewportGlideDriver = DisplayLinkDriver()
     var isViewportGlideActive: Bool { viewportGlide != nil }
     var viewportGlideTarget: CGPoint? { viewportGlide?.target }
 
-    private struct ZoomAnimationState {
-        let startScale: CGFloat
-        let targetScale: CGFloat
-        let startTime: CFTimeInterval
-        let duration: TimeInterval
-        weak var anchorPage: PDFPage?
-        let anchorPagePoint: CGPoint?
-        let fallbackNormalizedCenter: CGPoint?
-    }
+    private var wheelScrollSpring = WheelScrollSpring()
+    private let wheelScrollDriver = DisplayLinkDriver()
+    var isWheelScrollActive: Bool { wheelScrollSpring.isMoving }
+    var isZoomAnimationActive: Bool { false }
 
-    private var zoomAnimation: ZoomAnimationState?
-    private var zoomDisplayLink: CADisplayLink?
-    private var zoomFallbackTimer: Timer?
-
-    var isZoomAnimationActive: Bool { zoomAnimation != nil }
-    var targetZoomScaleFactor: CGFloat? { zoomAnimation?.targetScale }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        disableDocumentAnalysis()
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        disableDocumentAnalysis()
-    }
-
-    override var document: PDFDocument? {
-        didSet {
-            disableDocumentAnalysis()
-        }
-    }
+    override init(frame frameRect: NSRect) { super.init(frame: frameRect); disableDocumentAnalysis() }
+    required init?(coder: NSCoder) { super.init(coder: coder); disableDocumentAnalysis() }
+    override var document: PDFDocument? { didSet { disableDocumentAnalysis() } }
 
     func disableDocumentAnalysis() {
-        if responds(to: Selector(("setDocumentAnalysisEnabled:"))) {
-            setValue(false, forKey: "documentAnalysisEnabled")
+        for (setter, key) in [
+            ("setDocumentAnalysisEnabled:", "documentAnalysisEnabled"),
+            ("setFormDetectionEnabled:", "formDetectionEnabled"),
+            ("setEnableDataDetectors:", "enableDataDetectors"),
+        ] where responds(to: Selector((setter))) {
+            setValue(false, forKey: key)
         }
-        if responds(to: Selector(("setFormDetectionEnabled:"))) {
-            setValue(false, forKey: "formDetectionEnabled")
+    }
+
+    override func layout() {
+        super.layout()
+        applyReaderContentInsets()
+    }
+
+    func applyReaderContentInsets() {
+        guard let scrollView = documentView?.enclosingScrollView else { return }
+        let clipView = scrollView.contentView
+        if scrollView.automaticallyAdjustsContentInsets { scrollView.automaticallyAdjustsContentInsets = false }
+        if clipView.automaticallyAdjustsContentInsets { clipView.automaticallyAdjustsContentInsets = false }
+        // Keep NSScrollView insets zero and apply top toolbar clearance on NSClipView so macOS 26/27
+        // does not clamp the overlay vertical scroller below the titlebar when the inspector is collapsed.
+        if !scrollView.contentInsets.isZero { scrollView.contentInsets = NSEdgeInsets() }
+        if !scrollView.scrollerInsets.isZero { scrollView.scrollerInsets = NSEdgeInsets() }
+        if clipView.contentInsets.top != topContentInset {
+            var insets = clipView.contentInsets
+            insets.top = topContentInset
+            clipView.contentInsets = insets
         }
-        if responds(to: Selector(("setEnableDataDetectors:"))) {
-            setValue(false, forKey: "enableDataDetectors")
+        if scrollView.scrollerStyle != .overlay { scrollView.scrollerStyle = .overlay }
+    }
+
+    func isWindowDragPoint(_ point: NSPoint) -> Bool {
+        guard topContentInset > 0, bounds.contains(point) else { return false }
+        let distanceFromTop = isFlipped ? point.y - bounds.minY : bounds.maxY - point.y
+        guard distanceFromTop < topContentInset else { return false }
+        if let scroller = documentView?.enclosingScrollView?.verticalScroller,
+           !scroller.isHidden, convert(scroller.bounds, from: scroller).contains(point) { return false }
+        return true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        isWindowDragPoint(convert(point, from: superview)) ? self : super.hitTest(point)
+    }
+
+    private var documentScrollView: NSScrollView? { documentView?.enclosingScrollView }
+    private func reflectScrollers() { if let sv = documentScrollView { sv.reflectScrolledClipView(sv.contentView) } }
+    private func repositionPopoverIfPresented() { if popoverCoordinator.presentedAnnotationID != nil { popoverCoordinator.reposition() } }
+
+    private func forEachAffectedOverlay(_ currentID: (AnnotationPageOverlayView) -> UUID?, nextID: UUID?, apply: (AnnotationPageOverlayView) -> Void) {
+        for overlay in pageOverlayViews.allObjects where overlay.containsAnnotation(currentID(overlay)) || overlay.containsAnnotation(nextID) {
+            apply(overlay)
         }
     }
 
     var selectedAnnotationID: UUID? {
         didSet {
             guard oldValue != selectedAnnotationID else { return }
-            for overlay in pageOverlayViews.allObjects where overlay.containsAnnotation(oldValue) || overlay.containsAnnotation(selectedAnnotationID) {
-                overlay.selectedAnnotationID = selectedAnnotationID
-            }
+            forEachAffectedOverlay({ _ in oldValue }, nextID: selectedAnnotationID) { $0.selectedAnnotationID = selectedAnnotationID }
         }
     }
+
     private lazy var popoverCoordinator = AnnotationPopoverCoordinator(hostView: self)
     private lazy var interactionController: AnnotationInteractionController = AnnotationInteractionController(
-        onHoveredAnnotationChanged: { [weak self] annotationID in
-            guard let self else { return }
-            for overlay in self.pageOverlayViews.allObjects where overlay.containsAnnotation(overlay.hoveredAnnotationID) || overlay.containsAnnotation(annotationID) {
-                overlay.hoveredAnnotationID = annotationID
-            }
+        onHoveredAnnotationChanged: { [weak self] id in
+            self?.forEachAffectedOverlay(\.hoveredAnnotationID, nextID: id) { $0.hoveredAnnotationID = id }
         },
-        onTransientAnnotationChanged: { [weak self] annotationID in
+        onTransientAnnotationChanged: { [weak self] id in
             guard let self else { return }
-            let alpha = self.interactionController.transientOpacity
-            for overlay in self.pageOverlayViews.allObjects where overlay.containsAnnotation(overlay.transientAnnotationID) || overlay.containsAnnotation(annotationID) {
-                overlay.transientHighlightAlpha = alpha
-                overlay.transientAnnotationID = annotationID
+            let alpha = interactionController.transientOpacity
+            forEachAffectedOverlay(\.transientAnnotationID, nextID: id) {
+                $0.transientHighlightAlpha = alpha; $0.transientAnnotationID = id
             }
         },
         onTransientOpacityChanged: { [weak self] opacity in
-            guard let self, let transientID = self.interactionController.transientAnnotationID else { return }
-            for overlay in self.pageOverlayViews.allObjects where overlay.containsAnnotation(transientID) {
-                overlay.transientHighlightAlpha = opacity
-            }
+            guard let self, let id = interactionController.transientAnnotationID else { return }
+            forEachAffectedOverlay({ _ in nil }, nextID: id) { $0.transientHighlightAlpha = opacity }
         }
     )
 
     func updateOverlayAnnotations(_ next: [Int: [Annotation]], revision: Int?) {
-        if let revision, revision == lastAnnotationsRevision {
-            return
-        }
-        if revision == nil, Self.hasIdenticalAnnotationStorage(overlayAnnotations, next) {
-            return
-        }
+        if let revision, revision == lastAnnotationsRevision { return }
+        if revision == nil, Self.hasIdenticalAnnotationStorage(overlayAnnotations, next) { return }
         lastAnnotationsRevision = revision
         overlayAnnotations = next
     }
 
-    private static func hasIdenticalAnnotationStorage(
-        _ lhs: [Int: [Annotation]],
-        _ rhs: [Int: [Annotation]]
-    ) -> Bool {
+    private static func hasIdenticalAnnotationStorage(_ lhs: [Int: [Annotation]], _ rhs: [Int: [Annotation]]) -> Bool {
         guard lhs.count == rhs.count else { return false }
-        for (pageIndex, lhsItems) in lhs {
-            guard let rhsItems = rhs[pageIndex], lhsItems.count == rhsItems.count else {
+        for (pageIndex, l) in lhs {
+            guard let r = rhs[pageIndex], l.count == r.count else { return false }
+            if !l.isEmpty && l.withUnsafeBufferPointer({ lb in r.withUnsafeBufferPointer { lb.baseAddress != $0.baseAddress } }) {
                 return false
             }
-            if lhsItems.isEmpty { continue }
-            let sameBuffer = lhsItems.withUnsafeBufferPointer { lBuf in
-                rhsItems.withUnsafeBufferPointer { rBuf in
-                    lBuf.baseAddress == rBuf.baseAddress
-                }
-            }
-            if !sameBuffer { return false }
         }
         return true
     }
@@ -243,81 +189,52 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     var overlayAnnotations: [Int: [Annotation]] = [:] {
         didSet {
             guard oldValue != overlayAnnotations else { return }
+            hitIndexByPage.removeAll(keepingCapacity: true)
             for overlay in pageOverlayViews.allObjects {
                 let next = overlayAnnotations[overlay.pageIndex] ?? []
-                if overlay.annotations != next {
-                    overlay.annotations = next
-                }
+                if overlay.annotations != next { overlay.annotations = next }
             }
-            reconcileAnnotationInteraction()
+            let availableIDs = Set(overlayAnnotations.values.joined().map(\.id))
+            interactionController.reconcile(availableAnnotationIDs: availableIDs)
+            popoverCoordinator.reconcile(availableAnnotationIDs: availableIDs)
         }
     }
 
+    private func cancelActiveMotion() { cancelViewportGlide(); cancelWheelScroll(); cancelZoomAnimation() }
+
     func resetAnnotationInteraction() {
-        dragState = nil
-        pendingMarkupClick = nil
-        lastTextProbe = nil
-        cancelViewportGlide()
-        cancelZoomAnimation()
-        interactionController.reset()
-        popoverCoordinator.reset()
+        dragState = nil; pendingMarkupClick = nil; lastTextProbe = nil
+        cancelActiveMotion(); interactionController.reset(); popoverCoordinator.reset()
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            cancelViewportGlide()
-            cancelZoomAnimation()
-        }
+        if newWindow == nil { cancelActiveMotion() }
         super.viewWillMove(toWindow: newWindow)
     }
 
-    func stopObservingDocumentScrolling() {
-        cancelViewportGlide()
-        cancelZoomAnimation()
-        if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
-        if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver) }
-        if let endLiveScrollObserver { NotificationCenter.default.removeObserver(endLiveScrollObserver) }
-        scrollObserver = nil
-        liveScrollObserver = nil
-        endLiveScrollObserver = nil
-        observedClipView = nil
+    private func clearScrollObservers() {
+        scrollObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        scrollObservers.removeAll()
     }
 
+    func stopObservingDocumentScrolling() { cancelActiveMotion(); clearScrollObservers(); observedClipView = nil }
+
     func observeDocumentScrolling() {
-        guard let scrollView = documentView?.enclosingScrollView else { return }
+        guard let scrollView = documentScrollView else { return }
         let clipView = scrollView.contentView
         guard observedClipView !== clipView else { return }
-        if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
-        if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver) }
-        if let endLiveScrollObserver { NotificationCenter.default.removeObserver(endLiveScrollObserver) }
-        observedClipView = clipView
-        clipView.postsBoundsChangedNotifications = true
+        clearScrollObservers(); observedClipView = clipView; clipView.postsBoundsChangedNotifications = true
         let handleScroll: @Sendable (Notification) -> Void = { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self,
-                      !self.isViewportGlideActive,
-                      self.popoverCoordinator.presentedAnnotationID != nil else { return }
-                self.popoverCoordinator.reposition()
+            runOnMainActor { [weak self] in
+                guard let self, !self.isViewportGlideActive else { return }
+                self.repositionPopoverIfPresented()
             }
         }
-        scrollObserver = NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification,
-            object: clipView,
-            queue: .main,
-            using: handleScroll
-        )
-        liveScrollObserver = NotificationCenter.default.addObserver(
-            forName: NSScrollView.didLiveScrollNotification,
-            object: scrollView,
-            queue: .main,
-            using: handleScroll
-        )
-        endLiveScrollObserver = NotificationCenter.default.addObserver(
-            forName: NSScrollView.didEndLiveScrollNotification,
-            object: scrollView,
-            queue: .main,
-            using: handleScroll
-        )
+        scrollObservers = [
+            (NSView.boundsDidChangeNotification, clipView as AnyObject),
+            (NSScrollView.didLiveScrollNotification, scrollView as AnyObject),
+            (NSScrollView.didEndLiveScrollNotification, scrollView as AnyObject),
+        ].map { NotificationCenter.default.addObserver(forName: $0.0, object: $0.1, queue: nil, using: handleScroll) }
     }
 
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> NSView? {
@@ -340,13 +257,13 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let mouseTrackingArea { removeTrackingArea(mouseTrackingArea) }
-        let trackingArea = NSTrackingArea(
+        let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
             owner: self
         )
-        addTrackingArea(trackingArea)
-        mouseTrackingArea = trackingArea
+        addTrackingArea(area)
+        mouseTrackingArea = area
     }
 
     override func cursorUpdate(with event: NSEvent) {
@@ -357,49 +274,28 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
 
     func cursor(at viewPoint: CGPoint) -> NSCursor {
         let page = page(for: viewPoint, nearest: false)
-        let pagePoint = page.map { convert(viewPoint, to: $0) }
-        return cursor(
-            at: viewPoint,
-            page: page,
-            pagePoint: pagePoint,
-            precomputedTarget: nil,
-            hasPrecomputedTarget: false
-        )
+        return cursor(at: viewPoint, page: page, pagePoint: page.map { convert(viewPoint, to: $0) })
     }
 
     private func cursor(
         at viewPoint: CGPoint,
         page: PDFPage?,
         pagePoint: CGPoint?,
-        precomputedTarget: (annotation: Annotation, page: PDFPage)?,
-        hasPrecomputedTarget: Bool
+        precomputedTarget: ((annotation: Annotation, page: PDFPage)?)? = nil
     ) -> NSCursor {
         if isWindowDragPoint(viewPoint) { return .arrow }
-        let target = hasPrecomputedTarget
-            ? precomputedTarget
-            : page.flatMap { p in pagePoint.flatMap { annotationTarget(on: p, at: $0) } }
-        // Sticky Note tool creates a note on click anywhere there is no existing
-        // annotation, including over text. Match the click behavior with a crosshair.
+        let target = precomputedTarget ?? page.flatMap { p in pagePoint.flatMap { annotationTarget(on: p, at: $0) } }
         if annotationTool == .note, target == nil { return .crosshair }
-        // Text remains a text target even when it carries a highlight, link,
-        // or other annotation. Do not let annotation hit testing win here.
         if let page, let pagePoint, isOverText(on: page, at: pagePoint) { return .iBeam }
-        if target != nil { return .pointingHand }
-        return .arrow
+        return target != nil ? .pointingHand : .arrow
     }
 
     override func keyDown(with event: NSEvent) {
-        let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
-        let isDeleteKey = event.keyCode == 51 || event.keyCode == 117
-        if isDeleteKey,
-           event.modifierFlags.intersection(disallowedModifiers).isEmpty,
-           let selectedID = selectedAnnotationID,
-           let annotation = liveAnnotationIfPresent(id: selectedID) {
-            Task { @MainActor [weak self] in
-                if await self?.onDeleteAnnotation?(annotation) == true {
-                    self?.popoverCoordinator.dismiss(for: annotation.id)
-                }
-            }
+        if (event.keyCode == 51 || event.keyCode == 117),
+           event.modifierFlags.intersection(Self.disallowedKeyModifiers).isEmpty,
+           let id = selectedAnnotationID,
+           let annotation = liveAnnotationIfPresent(id: id) {
+            deleteAnnotation(annotation)
             return
         }
         super.keyDown(with: event)
@@ -416,177 +312,103 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             page: target?.page,
             presentationContext: popoverCoordinator.policyContext,
             presentedAnnotationID: popoverCoordinator.presentedAnnotationID,
-            present: { [weak self] annotation, page in
-                self?.handleAnnotationPresentation(annotation, on: page, request: .hover)
-            }
+            present: { [weak self] a, p in self?.handleAnnotationPresentation(a, on: p, request: .hover) }
         )
-        // PDFKit has tracking areas of its own. Reapply our policy on every
-        // move, including moves between glyphs within the same tracking area.
-        cursor(
-            at: viewPoint,
-            page: page,
-            pagePoint: pagePoint,
-            precomputedTarget: target,
-            hasPrecomputedTarget: true
-        ).set()
+        cursor(at: viewPoint, page: page, pagePoint: pagePoint, precomputedTarget: .some(target)).set()
     }
 
     override func mouseExited(with event: NSEvent) {
         interactionController.clearHover()
-        // The destination view owns the cursor now. Setting an arrow here can
-        // overwrite the split divider's resize cursor after AppKit sets it.
     }
 
     override func scrollWheel(with event: NSEvent) {
         cancelViewportGlide()
+        if handleDiscreteWheelScroll(event) { return }
+        cancelWheelScroll()
         super.scrollWheel(with: event)
-        if popoverCoordinator.presentedAnnotationID != nil {
-            popoverCoordinator.reposition()
-        }
+        repositionPopoverIfPresented()
     }
 
-    override func magnify(with event: NSEvent) {
-        cancelViewportGlide()
-        cancelZoomAnimation()
-        super.magnify(with: event)
-    }
+    override func magnify(with event: NSEvent) { cancelActiveMotion(); super.magnify(with: event) }
 
     override func mouseDown(with event: NSEvent) {
         let viewPoint = convert(event.locationInWindow, from: nil)
         suppressesMarkupOnMouseUp = false
         if isWindowDragPoint(viewPoint), let window {
-            suppressesMarkupOnMouseUp = true
-            interactionController.clearHover()
-            window.performDrag(with: event)
+            suppressesMarkupOnMouseUp = true; interactionController.clearHover(); window.performDrag(with: event)
             return
         }
-        cancelViewportGlide()
+        cancelViewportGlide(); cancelWheelScroll()
         if let target = annotationTarget(at: viewPoint) {
             interactionController.cancelPendingHoverPresentation()
-            if target.annotation.kind == .highlight
-                || target.annotation.kind == .underline
-                || target.annotation.kind == .strikeout {
-                // Text markup sits directly over selectable text: let PDFKit
-                // track drag-selection, and upgrade a plain click to pin/edit.
-                pendingMarkupClick = (
-                    annotation: target.annotation,
-                    page: target.page,
-                    startViewPoint: viewPoint
-                )
-                didReceiveMouseUpForMarkupClick = false
-                clearSelection()
-                super.mouseDown(with: event)
-                if let pending = pendingMarkupClick,
-                   !didReceiveMouseUpForMarkupClick,
-                   NSApp.currentEvent?.type == .leftMouseUp {
-                    pendingMarkupClick = nil
-                    finalizeMarkupClickOrSelection(pending)
+            if target.annotation.kind.isMarkup {
+                pendingMarkupClick = (target.annotation, target.page, viewPoint); didReceiveMouseUpForMarkupClick = false
+                clearSelection(); super.mouseDown(with: event)
+                if let pending = pendingMarkupClick, !didReceiveMouseUpForMarkupClick, NSApp.currentEvent?.type == .leftMouseUp {
+                    pendingMarkupClick = nil; finalizeMarkupClickOrSelection(pending)
                 }
                 return
             }
             suppressesMarkupOnMouseUp = true
             onSelectAnnotationRequest?(target.annotation.id)
             if target.annotation.kind == .note {
-                // Notes stay movable: pin the preview on press, and only if
-                // the gesture crosses the drag threshold does mouseDragged
-                // dismiss it and move the note instead.
-                dragState = (
-                    annotation: target.annotation,
-                    page: target.page,
-                    startViewPoint: viewPoint,
-                    startBounds: target.annotation.bounds,
-                    didMove: false
-                )
+                dragState = DragState(annotation: target.annotation, page: target.page, startViewPoint: viewPoint, startBounds: target.annotation.bounds)
             }
-            // Carets and notes pin the preview on press. The hover preview is
-            // semitransient, so it is still open here and gets upgraded in place
-            // rather than racing a closing popover.
             handleAnnotationPresentation(target.annotation, on: target.page, request: .documentClick)
             return
         }
-        if annotationTool == .note || annotationTool == .insertText,
-           let page = page(for: viewPoint, nearest: false),
-           let document,
-           let pageIndex = document.validPageIndex(for: page) {
-            suppressesMarkupOnMouseUp = true
-            popoverCoordinator.dismiss()
-            onDeselectAnnotationRequest?()
-            let rawPoint = convert(viewPoint, to: page)
-            if annotationTool == .note {
-                onCreateNoteRequest?(PDFPagePoint(pageIndex: pageIndex, point: rawPoint))
-            } else if let point = insertionPoint(for: rawPoint, on: page) {
-                onCreateInsertTextRequest?(PDFPagePoint(pageIndex: pageIndex, point: point))
+        if (annotationTool == .note || annotationTool == .insertText),
+           let location = pagePoint(at: viewPoint), let page = document?.page(at: location.pageIndex) {
+            suppressesMarkupOnMouseUp = true; popoverCoordinator.dismiss(); onDeselectAnnotationRequest?()
+            if annotationTool == .note { onCreateNoteRequest?(location) }
+            else if let point = insertionPoint(for: location.point, on: page) {
+                onCreateInsertTextRequest?(PDFPagePoint(pageIndex: location.pageIndex, point: point))
             }
             return
         }
-        popoverCoordinator.dismiss()
-        onDeselectAnnotationRequest?()
-        super.mouseDown(with: event)
+        popoverCoordinator.dismiss(); onDeselectAnnotationRequest?(); super.mouseDown(with: event)
+    }
+
+    private func exceededDragThreshold(from start: CGPoint, to current: CGPoint) -> Bool {
+        hypot(current.x - start.x, current.y - start.y) >= Self.annotationDragThreshold
     }
 
     override func mouseDragged(with event: NSEvent) {
         cancelViewportGlide()
-        if let pending = pendingMarkupClick {
-            let viewPoint = convert(event.locationInWindow, from: nil)
-            if hypot(
-                viewPoint.x - pending.startViewPoint.x,
-                viewPoint.y - pending.startViewPoint.y
-            ) >= Self.annotationDragThreshold {
-                popoverCoordinator.dismiss()
-            }
-            super.mouseDragged(with: event)
-            return
-        }
-        guard var drag = dragState else {
-            super.mouseDragged(with: event)
-            return
-        }
         let viewPoint = convert(event.locationInWindow, from: nil)
+        if let pending = pendingMarkupClick {
+            if exceededDragThreshold(from: pending.startViewPoint, to: viewPoint) { popoverCoordinator.dismiss() }
+            super.mouseDragged(with: event)
+            return
+        }
+        guard var drag = dragState else { super.mouseDragged(with: event); return }
         if !drag.didMove {
-            guard hypot(
-                viewPoint.x - drag.startViewPoint.x,
-                viewPoint.y - drag.startViewPoint.y
-            ) >= Self.annotationDragThreshold else { return }
-            drag.didMove = true
-            dragState = drag
-            // Dragging has begun: drop the pinned preview and move the annotation.
-            popoverCoordinator.dismiss()
+            guard exceededDragThreshold(from: drag.startViewPoint, to: viewPoint) else { return }
+            drag.didMove = true; dragState = drag; popoverCoordinator.dismiss()
         }
         updateDrag(to: viewPoint)
     }
 
     override func mouseUp(with event: NSEvent) {
         if let pending = pendingMarkupClick {
-            didReceiveMouseUpForMarkupClick = true
-            pendingMarkupClick = nil
-            super.mouseUp(with: event)
-            finalizeMarkupClickOrSelection(pending)
+            didReceiveMouseUpForMarkupClick = true; pendingMarkupClick = nil
+            super.mouseUp(with: event); finalizeMarkupClickOrSelection(pending)
             return
         }
         if let drag = dragState {
             dragState = nil
-            // The preview was already pinned on mouseDown; mouseUp only
-            // commits a real drag as a move.
-            if drag.didMove, let onMoveAnnotationRequest {
-                onMoveAnnotationRequest(drag.annotation, drag.annotation.bounds)
-            }
+            if drag.didMove { onMoveAnnotationRequest?(drag.annotation, drag.annotation.bounds) }
             return
         }
         super.mouseUp(with: event)
-        guard !suppressesMarkupOnMouseUp,
-              let kind = annotationTool.markupKind else { return }
-        createMarkupFromActiveSelection(kind: kind)
+        if !suppressesMarkupOnMouseUp, let kind = annotationTool.markupKind { createMarkupFromActiveSelection(kind: kind) }
     }
 
-    private func finalizeMarkupClickOrSelection(
-        _ pending: (annotation: Annotation, page: PDFPage, startViewPoint: CGPoint)
-    ) {
+    private func finalizeMarkupClickOrSelection(_ pending: (annotation: Annotation, page: PDFPage, startViewPoint: CGPoint)) {
         if let selected = currentSelection?.string, !selected.isEmpty {
             popoverCoordinator.dismiss()
             onDeselectAnnotationRequest?()
-            if let kind = annotationTool.markupKind {
-                createMarkupFromActiveSelection(kind: kind)
-            }
+            if let kind = annotationTool.markupKind { createMarkupFromActiveSelection(kind: kind) }
         } else {
             onSelectAnnotationRequest?(pending.annotation.id)
             handleAnnotationPresentation(pending.annotation, on: pending.page, request: .documentClick)
@@ -594,38 +416,31 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
     }
 
     private func updateDrag(to viewPoint: CGPoint) {
-        guard let drag = dragState else { return }
+        guard var drag = dragState else { return }
         let pagePoint = convert(viewPoint, to: drag.page)
         let startPagePoint = convert(drag.startViewPoint, to: drag.page)
-        let offset = CGPoint(
-            x: pagePoint.x - startPagePoint.x,
-            y: pagePoint.y - startPagePoint.y
-        )
-        var updated = drag.annotation
-        updated.bounds = Self.clampedBounds(
-            drag.startBounds.offsetBy(dx: offset.x, dy: offset.y),
+        drag.annotation.bounds = Self.clampedBounds(
+            drag.startBounds.offsetBy(dx: pagePoint.x - startPagePoint.x, dy: pagePoint.y - startPagePoint.y),
             within: drag.page.bounds(for: displayBox)
         )
-        var pageAnnotations = overlayAnnotations[updated.pageIndex] ?? []
-        if let index = pageAnnotations.firstIndex(where: { $0.id == updated.id }) {
-            pageAnnotations[index] = updated
-            overlayAnnotations[updated.pageIndex] = pageAnnotations
+        var pageAnnotations = overlayAnnotations[drag.annotation.pageIndex] ?? []
+        if let index = pageAnnotations.firstIndex(where: { $0.id == drag.annotation.id }) {
+            pageAnnotations[index] = drag.annotation
+            overlayAnnotations[drag.annotation.pageIndex] = pageAnnotations
         }
-        dragState = (annotation: updated, page: drag.page, startViewPoint: drag.startViewPoint, startBounds: drag.startBounds, didMove: drag.didMove)
+        dragState = drag
     }
 
     static func clampedBounds(_ rect: CGRect, within pageBounds: CGRect) -> CGRect {
-        let minX = pageBounds.minX
-        let maxX = max(minX, pageBounds.maxX - rect.width)
-        let minY = pageBounds.minY
-        let maxY = max(minY, pageBounds.maxY - rect.height)
-        return CGRect(
-            x: min(max(rect.origin.x, minX), maxX),
-            y: min(max(rect.origin.y, minY), maxY),
+        CGRect(
+            x: min(max(rect.origin.x, pageBounds.minX), max(pageBounds.minX, pageBounds.maxX - rect.width)),
+            y: min(max(rect.origin.y, pageBounds.minY), max(pageBounds.minY, pageBounds.maxY - rect.height)),
             width: rect.width,
             height: rect.height
         )
     }
+
+    // MARK: - Context Menu & Selection Markup
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
@@ -637,34 +452,24 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
                 addMenuItem("Copy Comment", action: #selector(copyAnnotationCommentFromMenu(_:)), to: menu)
             }
             addMenuItem("Edit Annotation…", action: #selector(editAnnotationFromMenu(_:)), to: menu)
-
             contextMenuStatusTarget.onSelect = { [weak self] status in
                 guard let self, let status, let target = self.contextMenuAnnotation else { return }
-                Task { @MainActor [weak self] in
-                    _ = await self?.onUpdateStatus?(target, status)
-                }
+                Task { @MainActor [weak self] in _ = await self?.onUpdateStatus?(target, status) }
             }
             let statusItem = NSMenuItem(title: "Set Status", action: nil, keyEquivalent: "")
-            statusItem.submenu = AnnotationStatusMenu.make(
-                selection: annotation.status,
-                includeAll: false,
-                target: contextMenuStatusTarget
-            )
+            statusItem.submenu = AnnotationStatusMenu.make(selection: annotation.status, includeAll: false, target: contextMenuStatusTarget)
             menu.addItem(statusItem)
-
             menu.addItem(.separator())
             addMenuItem("Delete Annotation", action: #selector(deleteAnnotationFromMenu(_:)), to: menu)
             return menu
         }
         contextMenuPagePoint = pagePoint(at: viewPoint)
         if markupSelection() != nil {
-            // Text is selected: offer markup over the selection.
             if !menu.items.isEmpty { menu.addItem(.separator()) }
-            addMenuItem("Add Highlight", action: #selector(addHighlightFromMenu(_:)), to: menu)
-            addMenuItem("Add Underline", action: #selector(addUnderlineFromMenu(_:)), to: menu)
-            addMenuItem("Add Strikethrough", action: #selector(addStrikeoutFromMenu(_:)), to: menu)
+            addMenuItem("Add Highlight", action: #selector(highlightSelection(_:)), to: menu)
+            addMenuItem("Add Underline", action: #selector(underlineSelection(_:)), to: menu)
+            addMenuItem("Add Strikethrough", action: #selector(strikeoutSelection(_:)), to: menu)
         } else if let contextMenuPagePoint {
-            // No selection: offer point-based annotations at the click location.
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             addMenuItem("Add Sticky Note", action: #selector(addNoteFromMenu(_:)), to: menu)
             if let page = document?.page(at: contextMenuPagePoint.pageIndex),
@@ -677,102 +482,56 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
 
     private func pagePoint(at viewPoint: CGPoint) -> PDFPagePoint? {
         guard let page = page(for: viewPoint, nearest: false),
-              let document,
-              let pageIndex = document.validPageIndex(for: page) else { return nil }
-        return PDFPagePoint(
-            pageIndex: pageIndex,
-            point: convert(viewPoint, to: page)
-        )
+              let pageIndex = document?.validPageIndex(for: page) else { return nil }
+        return PDFPagePoint(pageIndex: pageIndex, point: convert(viewPoint, to: page))
+    }
+
+    func markupSelection() -> PDFMarkupSelection? {
+        guard let document, let selection = currentSelection else { return nil }
+        var quadsByPage: [Int: [PDFMarkupQuad]] = [:]
+        func appendQuads(from selections: [PDFSelection]) {
+            for sel in selections {
+                for page in sel.pages {
+                    let b = sel.bounds(for: page)
+                    guard b.width > 0.01, b.height > 0.01, let pageIndex = document.validPageIndex(for: page) else { continue }
+                    quadsByPage[pageIndex, default: []].append(PDFMarkupQuad(
+                        topLeft: CGPoint(x: b.minX, y: b.maxY), topRight: CGPoint(x: b.maxX, y: b.maxY),
+                        bottomLeft: CGPoint(x: b.minX, y: b.minY), bottomRight: CGPoint(x: b.maxX, y: b.minY)
+                    ))
+                }
+            }
+        }
+        appendQuads(from: selection.selectionsByLine())
+        if quadsByPage.isEmpty { appendQuads(from: [selection]) }
+        let pages = quadsByPage.keys.sorted().map { PDFMarkupPageSelection(pageIndex: $0, quads: quadsByPage[$0] ?? []) }
+        return pages.isEmpty ? nil : PDFMarkupSelection(pages: pages, selectedText: selection.string ?? "")
     }
 
     @objc private func addNoteFromMenu(_ sender: Any?) {
-        guard let location = contextMenuPagePoint else { return }
-        onCreateNoteRequest?(location)
+        if let location = contextMenuPagePoint { onCreateNoteRequest?(location) }
     }
 
     @objc private func addInsertTextFromMenu(_ sender: Any?) {
         guard let location = contextMenuPagePoint,
               let page = document?.page(at: location.pageIndex),
               let point = insertionPoint(for: location.point, on: page) else { return }
-        onCreateInsertTextRequest?(
-            PDFPagePoint(
-                pageIndex: location.pageIndex,
-                point: point
-            )
-        )
-    }
-
-    func markupSelection() -> PDFMarkupSelection? {
-        guard let document, let selection = currentSelection else { return nil }
-        var quadsByPage: [Int: [PDFMarkupQuad]] = [:]
-
-        let lines = selection.selectionsByLine()
-        for line in lines {
-            for page in line.pages {
-                let bounds = line.bounds(for: page)
-                guard bounds.width > 0.01, bounds.height > 0.01,
-                      let pageIndex = document.validPageIndex(for: page) else { continue }
-                quadsByPage[pageIndex, default: []].append(
-                    PDFMarkupQuad(
-                        topLeft: CGPoint(x: bounds.minX, y: bounds.maxY),
-                        topRight: CGPoint(x: bounds.maxX, y: bounds.maxY),
-                        bottomLeft: CGPoint(x: bounds.minX, y: bounds.minY),
-                        bottomRight: CGPoint(x: bounds.maxX, y: bounds.minY)
-                    )
-                )
-            }
-        }
-
-        if quadsByPage.isEmpty {
-            for page in selection.pages {
-                let bounds = selection.bounds(for: page)
-                guard bounds.width > 0.01, bounds.height > 0.01,
-                      let pageIndex = document.validPageIndex(for: page) else { continue }
-                quadsByPage[pageIndex, default: []].append(
-                    PDFMarkupQuad(
-                        topLeft: CGPoint(x: bounds.minX, y: bounds.maxY),
-                        topRight: CGPoint(x: bounds.maxX, y: bounds.maxY),
-                        bottomLeft: CGPoint(x: bounds.minX, y: bounds.minY),
-                        bottomRight: CGPoint(x: bounds.maxX, y: bounds.minY)
-                    )
-                )
-            }
-        }
-
-        let pages = quadsByPage.keys.sorted().map {
-            PDFMarkupPageSelection(pageIndex: $0, quads: quadsByPage[$0] ?? [])
-        }
-        guard !pages.isEmpty else { return nil }
-        return PDFMarkupSelection(pages: pages, selectedText: selection.string ?? "")
-    }
-
-    @objc private func addHighlightFromMenu(_ sender: Any?) {
-        highlightSelection(sender)
-    }
-
-    @objc private func addUnderlineFromMenu(_ sender: Any?) {
-        underlineSelection(sender)
-    }
-
-    @objc private func addStrikeoutFromMenu(_ sender: Any?) {
-        strikeoutSelection(sender)
+        onCreateInsertTextRequest?(PDFPagePoint(pageIndex: location.pageIndex, point: point))
     }
 
     @objc private func copyAnnotationCommentFromMenu(_ sender: Any?) {
-        guard let text = contextMenuAnnotation?.contents?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        if let text = contextMenuAnnotation?.contents?.trimmedNilIfEmpty { NSPasteboard.copyString(text) }
     }
 
     @objc private func editAnnotationFromMenu(_ sender: Any?) {
-        guard let annotation = contextMenuAnnotation,
-              let page = document?.page(at: annotation.pageIndex) else { return }
+        guard let annotation = contextMenuAnnotation, let page = document?.page(at: annotation.pageIndex) else { return }
         handleAnnotationPresentation(annotation, on: page, request: .explicitEdit)
     }
 
     @objc private func deleteAnnotationFromMenu(_ sender: Any?) {
-        guard let annotation = contextMenuAnnotation else { return }
+        if let annotation = contextMenuAnnotation { deleteAnnotation(annotation) }
+    }
+
+    private func deleteAnnotation(_ annotation: Annotation) {
         Task { @MainActor [weak self] in
             if await self?.onDeleteAnnotation?(annotation) == true {
                 self?.popoverCoordinator.dismiss(for: annotation.id)
@@ -780,47 +539,31 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         }
     }
 
-    func handleAnnotationPresentation(
-        _ annotation: Annotation,
-        on page: PDFPage,
-        request: AnnotationPresentationRequest
-    ) {
+    func handleAnnotationPresentation(_ annotation: Annotation, on page: PDFPage, request: AnnotationPresentationRequest) {
         popoverCoordinator.handle(annotation, on: page, request: request)
     }
 
-    func flashTextRange(for annotation: Annotation) {
-        interactionController.flash(annotation)
-    }
+    func flashTextRange(for annotation: Annotation) { interactionController.flash(annotation) }
 
     // MARK: - Interruptible Lens-Pull Viewport Glide
 
-    /// Long-distance sanity: for jumps exceeding 4× viewport height, pre-position
-    /// to within 2.5× viewport height so far jumps feel brisk rather than dizzying.
-    static func adjustedGlideStart(
-        from currentOrigin: CGPoint,
-        to targetOrigin: CGPoint,
-        viewportHeight: CGFloat
-    ) -> CGPoint {
+    static let maxDirectGlideMultiplier: CGFloat = 1.6
+    static let farJumpApproachMultiplier: CGFloat = 0.85
+
+    static func adjustedGlideStart(from currentOrigin: CGPoint, to targetOrigin: CGPoint, viewportHeight: CGFloat) -> CGPoint {
         guard viewportHeight > 0 else { return currentOrigin }
-        let dx = targetOrigin.x - currentOrigin.x
-        let dy = targetOrigin.y - currentOrigin.y
-        let distance = hypot(dx, dy)
-        let maxDirectDistance = viewportHeight * 4.0
-        guard distance > maxDirectDistance, distance > 0 else {
-            return currentOrigin
-        }
-        let approachDistance = viewportHeight * 2.5
-        let ux = (currentOrigin.x - targetOrigin.x) / distance
-        let uy = (currentOrigin.y - targetOrigin.y) / distance
+        let distance = hypot(targetOrigin.x - currentOrigin.x, targetOrigin.y - currentOrigin.y)
+        guard distance > viewportHeight * maxDirectGlideMultiplier, distance > 0 else { return currentOrigin }
+        let approach = viewportHeight * farJumpApproachMultiplier
         return CGPoint(
-            x: targetOrigin.x + ux * approachDistance,
-            y: targetOrigin.y + uy * approachDistance
+            x: targetOrigin.x + (currentOrigin.x - targetOrigin.x) / distance * approach,
+            y: targetOrigin.y + (currentOrigin.y - targetOrigin.y) / distance * approach
         )
     }
 
     static func glideDuration(forDistance distance: CGFloat, viewportHeight: CGFloat) -> TimeInterval {
         guard viewportHeight > 0 else { return ReaderMotion.panel }
-        let ratio = min(1.0, max(0.0, Double(distance / (viewportHeight * 1.5))))
+        let ratio = min(1, max(0, Double(distance / (viewportHeight * 1.5))))
         return ReaderMotion.normal + (ReaderMotion.panel - ReaderMotion.normal) * ratio
     }
 
@@ -831,19 +574,19 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         }
     }
 
+    private var visibleContentSize: CGSize {
+        documentView?.enclosingScrollView?.contentView.bounds.size ?? documentView?.visibleRect.size ?? .zero
+    }
+
     private func constrainedScrollOrigin(_ desired: CGPoint) -> CGPoint {
         guard let documentView else { return desired }
         if let clipView = documentView.enclosingScrollView?.contentView {
-            return clipView.constrainBoundsRect(
-                NSRect(origin: desired, size: clipView.bounds.size)
-            ).origin
+            return clipView.constrainBoundsRect(NSRect(origin: desired, size: clipView.bounds.size)).origin
         }
-        let visibleSize = documentView.visibleRect.size
-        let maximumX = max(0, documentView.bounds.width - visibleSize.width)
-        let maximumY = max(0, documentView.bounds.height - visibleSize.height)
+        let visible = documentView.visibleRect.size
         return CGPoint(
-            x: min(max(0, desired.x), maximumX),
-            y: min(max(0, desired.y), maximumY)
+            x: min(max(0, desired.x), max(0, documentView.bounds.width - visible.width)),
+            y: min(max(0, desired.y), max(0, documentView.bounds.height - visible.height))
         )
     }
 
@@ -853,257 +596,198 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         if let scrollView = documentView.enclosingScrollView {
-            let clipView = scrollView.contentView
-            clipView.setBoundsOrigin(origin)
-            if reflectScrollers {
-                scrollView.reflectScrolledClipView(clipView)
-            }
+            scrollView.contentView.setBoundsOrigin(origin)
+            if reflectScrollers { scrollView.reflectScrolledClipView(scrollView.contentView) }
         } else {
             documentView.scroll(origin)
         }
     }
 
     private func currentScrollOrigin() -> CGPoint {
-        if let clipView = documentView?.enclosingScrollView?.contentView {
-            return clipView.bounds.origin
-        }
-        return documentView?.visibleRect.origin ?? .zero
+        documentView?.enclosingScrollView?.contentView.bounds.origin ?? documentView?.visibleRect.origin ?? .zero
+    }
+
+    private func centeredScrollOrigin(forDocumentPoint point: CGPoint, in documentView: NSView) -> CGPoint {
+        let visible = visibleContentSize
+        let yOffset = documentView.isFlipped ? (visible.height + topContentInset) / 2 : (visible.height - topContentInset) / 2
+        return constrainedScrollOrigin(CGPoint(x: point.x - visible.width / 2, y: point.y - yOffset))
     }
 
     private func centeredOrigin(forPagePoint pagePoint: CGPoint, on page: PDFPage) -> CGPoint? {
         ensureDocumentLayoutIfNeeded()
         guard let documentView else { return nil }
-        let pointInPDFView = convert(pagePoint, from: page)
-        let pointInDocument = documentView.convert(pointInPDFView, from: self)
-        guard pointInDocument.x.isFinite, pointInDocument.y.isFinite else { return nil }
-
-        let visibleSize = documentView.enclosingScrollView?.contentView.bounds.size
-            ?? documentView.visibleRect.size
-        let targetX = pointInDocument.x - visibleSize.width / 2
-        let targetY: CGFloat
-        if documentView.isFlipped {
-            targetY = pointInDocument.y - (visibleSize.height + topContentInset) / 2
-        } else {
-            targetY = pointInDocument.y - (visibleSize.height - topContentInset) / 2
-        }
-        return constrainedScrollOrigin(CGPoint(x: targetX, y: targetY))
+        let pt = documentView.convert(convert(pagePoint, from: page), from: self)
+        guard pt.x.isFinite, pt.y.isFinite else { return nil }
+        return centeredScrollOrigin(forDocumentPoint: pt, in: documentView)
     }
 
     private func pageTopOrigin(for page: PDFPage) -> CGPoint? {
         ensureDocumentLayoutIfNeeded()
         guard let documentView else { return nil }
-        let pageBounds = page.bounds(for: displayBox)
-        let topLeftInSelf = convert(CGPoint(x: pageBounds.minX, y: pageBounds.maxY), from: page)
-        let bottomRightInSelf = convert(CGPoint(x: pageBounds.maxX, y: pageBounds.minY), from: page)
-        let topLeftInDoc = documentView.convert(topLeftInSelf, from: self)
-        let bottomRightInDoc = documentView.convert(bottomRightInSelf, from: self)
-        guard topLeftInDoc.x.isFinite, topLeftInDoc.y.isFinite,
-              bottomRightInDoc.x.isFinite, bottomRightInDoc.y.isFinite else { return nil }
-
-        let visibleSize = documentView.enclosingScrollView?.contentView.bounds.size
-            ?? documentView.visibleRect.size
-        let pageMidX = (topLeftInDoc.x + bottomRightInDoc.x) / 2
-        let targetX = pageMidX - visibleSize.width / 2
-        let targetY: CGFloat
-        if documentView.isFlipped {
-            let pageTopY = min(topLeftInDoc.y, bottomRightInDoc.y)
-            targetY = pageTopY - topContentInset
-        } else {
-            let pageTopY = max(topLeftInDoc.y, bottomRightInDoc.y)
-            targetY = pageTopY - (visibleSize.height - topContentInset)
-        }
-        return constrainedScrollOrigin(CGPoint(x: targetX, y: targetY))
+        let b = page.bounds(for: displayBox)
+        let tl = documentView.convert(convert(CGPoint(x: b.minX, y: b.maxY), from: page), from: self)
+        let br = documentView.convert(convert(CGPoint(x: b.maxX, y: b.minY), from: page), from: self)
+        guard tl.x.isFinite, tl.y.isFinite, br.x.isFinite, br.y.isFinite else { return nil }
+        let visible = visibleContentSize
+        let targetY = documentView.isFlipped
+            ? min(tl.y, br.y) - topContentInset
+            : max(tl.y, br.y) - (visible.height - topContentInset)
+        return constrainedScrollOrigin(CGPoint(x: (tl.x + br.x) / 2 - visible.width / 2, y: targetY))
     }
 
-    func glideViewport(
-        to rawTarget: CGPoint,
-        duration: TimeInterval? = nil,
-        completion: @escaping @MainActor () -> Void = {}
-    ) {
-        let targetOrigin = constrainedScrollOrigin(rawTarget)
-        let currentOrigin = currentScrollOrigin()
-        let viewportHeight = documentView?.enclosingScrollView?.contentView.bounds.height
-            ?? documentView?.visibleRect.height
-            ?? bounds.height
+    private func clearViewportGlideState() {
+        viewportGlideDriver.stop(); viewportGlide = nil; viewportGlideCompletion = nil
+    }
 
-        let dx = targetOrigin.x - currentOrigin.x
-        let dy = targetOrigin.y - currentOrigin.y
-        let distance = hypot(dx, dy)
+    func glideViewport(to rawTarget: CGPoint, duration: TimeInterval? = nil, completion: @escaping @MainActor () -> Void = {}) {
+        cancelWheelScroll()
+        let targetOrigin = constrainedScrollOrigin(rawTarget), currentOrigin = currentScrollOrigin()
+        let viewportHeight = documentScrollView?.contentView.bounds.height ?? documentView?.visibleRect.height ?? bounds.height
+        let distance = hypot(targetOrigin.x - currentOrigin.x, targetOrigin.y - currentOrigin.y)
 
-        // Snap immediately when Reduce Motion is enabled or already at the target.
         if isReduceMotionEnabled || distance <= CGFloat(ViewportGlideMath.positionTolerance) {
-            stopViewportGlideTimers()
-            viewportGlide = nil
-            viewportGlideCompletion = nil
-            applyScrollOrigin(targetOrigin)
-            completion()
-            onViewportGlideSettled?()
+            clearViewportGlideState(); applyScrollOrigin(targetOrigin); completion(); onViewportGlideSettled?()
             return
         }
-
         let now = CACurrentMediaTime()
-        let resolvedDuration = duration ?? Self.glideDuration(forDistance: distance, viewportHeight: viewportHeight)
-        let maxDirectDistance = max(viewportHeight, 1) * 4.0
+        let maxDirect = max(viewportHeight, 1) * Self.maxDirectGlideMultiplier
 
-        if var activeGlide = viewportGlide, viewportHeight <= 0 || distance <= maxDirectDistance {
-            // Mid-glide retarget: preserve instantaneous velocity for zero-lurch transitions.
-            let elapsed = max(0, now - viewportGlideStartTime)
-            activeGlide.retarget(to: targetOrigin, at: elapsed, duration: resolvedDuration)
-            viewportGlide = activeGlide
-            viewportGlideStartTime = now
-            viewportGlideCompletion = completion
-            startViewportGlideDriverIfNeeded()
-            return
-        }
-
-        // Far jump (> 4× viewport height): pre-position to ~2.5× viewport height
-        // and smoothly glide the final approach.
-        let startOrigin: CGPoint
-        if viewportHeight > 0, distance > maxDirectDistance {
-            let prepositioned = constrainedScrollOrigin(
-                Self.adjustedGlideStart(
-                    from: currentOrigin,
-                    to: targetOrigin,
-                    viewportHeight: viewportHeight
-                )
-            )
-            applyScrollOrigin(prepositioned)
-            startOrigin = prepositioned
+        if var active = viewportGlide, viewportHeight <= 0 || distance <= maxDirect {
+            let resolved = duration ?? Self.glideDuration(forDistance: distance, viewportHeight: viewportHeight)
+            active.retarget(to: targetOrigin, at: max(0, now - viewportGlideStartTime), duration: resolved)
+            viewportGlide = active
         } else {
-            startOrigin = currentOrigin
+            var startOrigin = currentOrigin
+            if viewportHeight > 0, distance > maxDirect {
+                startOrigin = constrainedScrollOrigin(Self.adjustedGlideStart(from: currentOrigin, to: targetOrigin, viewportHeight: viewportHeight))
+                applyScrollOrigin(startOrigin, reflectScrollers: false)
+            }
+            let effective = hypot(targetOrigin.x - startOrigin.x, targetOrigin.y - startOrigin.y)
+            let resolved = duration ?? Self.glideDuration(forDistance: effective, viewportHeight: viewportHeight)
+            viewportGlide = CriticallyDampedGlide(from: startOrigin, to: targetOrigin, velocity: .zero, duration: resolved)
         }
-
-        viewportGlide = CriticallyDampedGlide(
-            from: startOrigin,
-            to: targetOrigin,
-            velocity: .zero,
-            duration: resolvedDuration
-        )
-        viewportGlideStartTime = now
-        viewportGlideCompletion = completion
-        startViewportGlideDriverIfNeeded()
+        viewportGlideStartTime = now; viewportGlideCompletion = completion
+        viewportGlideDriver.start(in: self) { [weak self] now in self?.stepViewportGlide(at: now) }
     }
 
     func stepViewportGlide(at now: CFTimeInterval = CACurrentMediaTime()) {
-        guard let glide = viewportGlide else {
-            stopViewportGlideTimers()
-            return
-        }
-        let elapsed = max(0, now - viewportGlideStartTime)
-        let sample = glide.sample(at: elapsed)
+        guard let glide = viewportGlide else { viewportGlideDriver.stop(); return }
+        let sample = glide.sample(at: max(0, now - viewportGlideStartTime))
         let targetOrigin = constrainedScrollOrigin(sample.point)
-
         if sample.isFinished {
             let completion = viewportGlideCompletion
-            stopViewportGlideTimers()
-            viewportGlide = nil
-            viewportGlideCompletion = nil
+            clearViewportGlideState()
             applyScrollOrigin(targetOrigin, reflectScrollers: true)
             popoverCoordinator.reposition()
-            completion?()
-            onViewportGlideSettled?()
+            completion?(); onViewportGlideSettled?()
         } else {
             applyScrollOrigin(targetOrigin, reflectScrollers: false)
         }
     }
 
     func cancelViewportGlide() {
-        guard viewportGlide != nil || viewportGlideDisplayLink != nil || viewportGlideFallbackTimer != nil else {
+        guard viewportGlide != nil || viewportGlideDriver.isActive else { return }
+        clearViewportGlideState(); reflectScrollers(); popoverCoordinator.reposition(); onViewportGlideCancelled?()
+    }
+
+    // MARK: - 120Hz Smooth Mouse-Wheel Gliding
+
+    private func handleDiscreteWheelScroll(_ event: NSEvent) -> Bool {
+        guard !isReduceMotionEnabled, !event.hasPreciseScrollingDeltas,
+              event.phase.isEmpty, event.momentumPhase.isEmpty,
+              event.modifierFlags.intersection(Self.disallowedKeyModifiers).isEmpty,
+              let scrollView = documentScrollView else { return false }
+        var rawDX = event.scrollingDeltaX, rawDY = event.scrollingDeltaY
+        if event.modifierFlags.contains(.shift), rawDX == 0 { rawDX = rawDY; rawDY = 0 }
+        guard rawDX != 0 || rawDY != 0 else { return false }
+        let dx = -rawDX * max(scrollView.horizontalLineScroll, 12)
+        let dy = (scrollView.contentView.isFlipped ? -rawDY : rawDY) * max(scrollView.verticalLineScroll, 12)
+        enqueueDiscreteWheelDelta(dx: dx, dy: dy, at: CACurrentMediaTime())
+        return true
+    }
+
+    func enqueueDiscreteWheelDelta(dx: CGFloat, dy: CGFloat, at now: CFTimeInterval = CACurrentMediaTime()) {
+        guard dx != 0 || dy != 0 else { return }
+        if isReduceMotionEnabled {
+            let current = currentScrollOrigin()
+            applyScrollOrigin(constrainedScrollOrigin(CGPoint(x: current.x + dx, y: current.y + dy)), reflectScrollers: true)
+            repositionPopoverIfPresented()
             return
         }
-        stopViewportGlideTimers()
-        viewportGlide = nil
-        viewportGlideCompletion = nil
-        if let scrollView = documentView?.enclosingScrollView {
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-        }
-        popoverCoordinator.reposition()
-        onViewportGlideCancelled?()
+        wheelScrollSpring.turn(dx: Double(dx), dy: Double(dy), at: now)
+        reflectScrollers()
+        wheelScrollDriver.start(in: self) { [weak self] now in self?.stepWheelScroll(at: now) }
     }
 
-    private func startViewportGlideDriverIfNeeded() {
-        guard viewportGlideDisplayLink == nil && viewportGlideFallbackTimer == nil else { return }
-        if window != nil {
-            let proxy = DisplayLinkProxy { [weak self] now in
-                self?.stepViewportGlide(at: now)
-            }
-            let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-            link.add(to: .main, forMode: .common)
-            viewportGlideDisplayLink = link
+    func stepWheelScroll(at now: CFTimeInterval = CACurrentMediaTime()) {
+        guard wheelScrollSpring.isMoving else { wheelScrollDriver.stop(); return }
+        let result = wheelScrollSpring.step(at: now, animate: !isReduceMotionEnabled)
+        let current = currentScrollOrigin()
+        let clamped = constrainedScrollOrigin(CGPoint(x: current.x + result.delta.x, y: current.y + result.delta.y))
+        let didMove = hypot(clamped.x - current.x, clamped.y - current.y) > 0.01
+
+        if !result.isMoving || !didMove {
+            wheelScrollSpring.cancel(); wheelScrollDriver.stop()
+            if didMove { applyScrollOrigin(clamped, reflectScrollers: true) } else { reflectScrollers() }
         } else {
-            let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.stepViewportGlide()
-                }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            viewportGlideFallbackTimer = timer
+            applyScrollOrigin(clamped, reflectScrollers: false)
+        }
+        repositionPopoverIfPresented()
+    }
+
+    func cancelWheelScroll() {
+        let wasActive = wheelScrollSpring.isMoving || wheelScrollDriver.isActive
+        wheelScrollSpring.cancel(); wheelScrollDriver.stop()
+        if wasActive { reflectScrollers() }
+    }
+
+    private func preparePagesAround(_ page: PDFPage) {
+        PDFKitDocumentBuilder.preparePage(page)
+        guard let document, let index = document.validPageIndex(for: page) else { return }
+        for neighbor in [index - 1, index + 1] where neighbor >= 0 && neighbor < document.pageCount {
+            if let adjacent = document.page(at: neighbor) { PDFKitDocumentBuilder.preparePage(adjacent) }
         }
     }
 
-    private func stopViewportGlideTimers() {
-        viewportGlideDisplayLink?.invalidate()
-        viewportGlideDisplayLink = nil
-        viewportGlideFallbackTimer?.invalidate()
-        viewportGlideFallbackTimer = nil
-    }
-
-    func center(
-        annotation: Annotation,
-        on page: PDFPage,
-        completion: @escaping @MainActor () -> Void = {}
-    ) {
-        let anchorRect = AnnotationOverlayRenderer.anchorBounds(for: annotation)
-        let effectiveRect = anchorRect.isEmpty ? annotation.bounds : anchorRect
-        let pageCenter = CGPoint(x: effectiveRect.midX, y: effectiveRect.midY)
-
+    func center(annotation: Annotation, on page: PDFPage, completion: @escaping @MainActor () -> Void = {}) {
+        preparePagesAround(page)
+        let anchor = AnnotationOverlayRenderer.anchorBounds(for: annotation)
+        let rect = anchor.isEmpty ? annotation.bounds : anchor
+        let pageCenter = CGPoint(x: rect.midX, y: rect.midY)
         if let targetOrigin = centeredOrigin(forPagePoint: pageCenter, on: page) {
-            let currentOrigin = currentScrollOrigin()
-            let distance = hypot(targetOrigin.x - currentOrigin.x, targetOrigin.y - currentOrigin.y)
-            if !isReduceMotionEnabled, distance > CGFloat(ViewportGlideMath.positionTolerance) {
+            let current = currentScrollOrigin()
+            if !isReduceMotionEnabled,
+               hypot(targetOrigin.x - current.x, targetOrigin.y - current.y) > CGFloat(ViewportGlideMath.positionTolerance) {
                 popoverCoordinator.dismissPreviewIfDifferent(from: annotation.id)
             }
             glideViewport(to: targetOrigin, completion: completion)
             return
         }
-
-        // Defensive fallback if document layout is unavailable.
         go(to: page)
         layoutDocumentView()
         layoutSubtreeIfNeeded()
-        if let targetOrigin = centeredOrigin(forPagePoint: pageCenter, on: page) {
-            applyScrollOrigin(targetOrigin)
-        }
+        if let targetOrigin = centeredOrigin(forPagePoint: pageCenter, on: page) { applyScrollOrigin(targetOrigin) }
         completion()
         onViewportGlideSettled?()
     }
 
-    /// Smoothly glides the viewport to the top of `page` (used for thumbnail/outline jumps).
-    func glideToPageTop(
-        _ page: PDFPage,
-        completion: @escaping @MainActor () -> Void = {}
-    ) {
+    func glideToPageTop(_ page: PDFPage, completion: @escaping @MainActor () -> Void = {}) {
+        preparePagesAround(page)
         if let targetOrigin = pageTopOrigin(for: page) {
             glideViewport(to: targetOrigin, completion: completion)
             return
         }
-        let topDestination = PDFDestination(
-            page: page,
-            at: CGPoint(x: 0, y: page.bounds(for: displayBox).maxY)
-        )
-        go(to: topDestination)
+        go(to: PDFDestination(page: page, at: CGPoint(x: 0, y: page.bounds(for: displayBox).maxY)))
         completion()
         onViewportGlideSettled?()
     }
 
-    /// Scrolls the PDF so the active search match is centered in the viewport
-    /// and triggers PDFKit's native animated find-selection highlight.
     func focus(searchSelection: PDFSelection) {
         if let page = searchSelection.pages.first {
-            let bounds = searchSelection.bounds(for: page)
-            if bounds.width > 0 || bounds.height > 0,
-               let targetOrigin = centeredOrigin(forPagePoint: CGPoint(x: bounds.midX, y: bounds.midY), on: page) {
+            preparePagesAround(page)
+            let b = searchSelection.bounds(for: page)
+            if (b.width > 0 || b.height > 0),
+               let targetOrigin = centeredOrigin(forPagePoint: CGPoint(x: b.midX, y: b.midY), on: page) {
                 setCurrentSelection(searchSelection, animate: false)
                 glideViewport(to: targetOrigin) { [weak self] in
                     guard let self else { return }
@@ -1118,402 +802,186 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
 
     // MARK: - Smooth Animated Zoom
 
-    private var effectiveMinScaleFactor: CGFloat {
-        minScaleFactor > 0 ? max(minScaleFactor, 0.1) : 0.25
-    }
-
-    private var effectiveMaxScaleFactor: CGFloat {
-        maxScaleFactor > effectiveMinScaleFactor ? min(maxScaleFactor, 10.0) : 8.0
-    }
-
-    private func clampedScaleFactor(_ scale: CGFloat) -> CGFloat {
-        min(max(scale, effectiveMinScaleFactor), effectiveMaxScaleFactor)
-    }
-
-    private func viewportVisualCenterInSelf() -> CGPoint {
-        let centerY: CGFloat
-        if isFlipped {
-            centerY = (bounds.minY + topContentInset + bounds.maxY) / 2
-        } else {
-            centerY = (bounds.minY + bounds.maxY - topContentInset) / 2
-        }
-        return CGPoint(x: bounds.midX, y: centerY)
-    }
+    private var effectiveMinScaleFactor: CGFloat { minScaleFactor > 0 ? max(minScaleFactor, 0.1) : 0.25 }
+    private var effectiveMaxScaleFactor: CGFloat { maxScaleFactor > effectiveMinScaleFactor ? min(maxScaleFactor, 10) : 8 }
+    private func clampedScaleFactor(_ scale: CGFloat) -> CGFloat { min(max(scale, effectiveMinScaleFactor), effectiveMaxScaleFactor) }
 
     func fitWidthScaleFactor() -> CGFloat? {
         guard let page = currentPage ?? document?.page(at: 0) else { return nil }
         let pageWidth = page.bounds(for: displayBox).width
         guard pageWidth > 0 else { return nil }
         let scrollWidth = documentView?.enclosingScrollView?.contentSize.width ?? bounds.width
-        let availableWidth = max(1, scrollWidth - 24)
-        return clampedScaleFactor(availableWidth / pageWidth)
+        return clampedScaleFactor(max(1, scrollWidth - 24) / pageWidth)
     }
 
-    func animatedZoomIn() {
-        let baseScale = zoomAnimation?.targetScale ?? scaleFactor
-        animateScaleFactor(to: baseScale * Self.zoomStepMultiplier)
-    }
-
-    func animatedZoomOut() {
-        let baseScale = zoomAnimation?.targetScale ?? scaleFactor
-        animateScaleFactor(to: baseScale / Self.zoomStepMultiplier)
-    }
-
-    func animatedZoomActualSize() {
-        animateScaleFactor(to: 1.0)
-    }
-
+    func animatedZoomIn() { animateScaleFactor(to: scaleFactor * Self.zoomStepMultiplier) }
+    func animatedZoomOut() { animateScaleFactor(to: scaleFactor / Self.zoomStepMultiplier) }
+    func animatedZoomActualSize() { animateScaleFactor(to: 1) }
     func animatedZoomFitPage() {
         let fitted = scaleFactorForSizeToFit
-        guard fitted.isFinite, fitted > 0 else { return }
-        animateScaleFactor(to: fitted)
+        if fitted.isFinite, fitted > 0 { animateScaleFactor(to: fitted) }
     }
-
     func animatedZoomFitWidth() {
-        guard let fitted = fitWidthScaleFactor(), fitted.isFinite, fitted > 0 else { return }
-        animateScaleFactor(to: fitted)
+        if let fitted = fitWidthScaleFactor(), fitted.isFinite, fitted > 0 { animateScaleFactor(to: fitted) }
     }
 
-    func animateScaleFactor(
-        to rawTargetScale: CGFloat,
-        duration: TimeInterval = ReaderMotion.normal
-    ) {
+    func animateScaleFactor(to rawTargetScale: CGFloat, duration: TimeInterval = ReaderMotion.normal) {
         guard rawTargetScale.isFinite, rawTargetScale > 0 else { return }
         autoScales = false
         cancelViewportGlide()
+        cancelWheelScroll()
 
         let targetScale = clampedScaleFactor(rawTargetScale)
         let currentScale = scaleFactor
-
-        // Preserve existing anchor if retargeting mid-zoom; otherwise capture viewport center.
-        let anchorPage: PDFPage?
-        let anchorPagePoint: CGPoint?
-        let fallbackNormalizedCenter: CGPoint?
-        if let existing = zoomAnimation {
-            anchorPage = existing.anchorPage
-            anchorPagePoint = existing.anchorPagePoint
-            fallbackNormalizedCenter = existing.fallbackNormalizedCenter
-        } else {
-            let centerInSelf = viewportVisualCenterInSelf()
-            if let page = page(for: centerInSelf, nearest: true) {
-                anchorPage = page
-                anchorPagePoint = convert(centerInSelf, to: page)
-            } else {
-                anchorPage = nil
-                anchorPagePoint = nil
-            }
-            if let documentView, documentView.bounds.width > 0, documentView.bounds.height > 0 {
-                let centerInDoc = documentView.convert(centerInSelf, from: self)
-                fallbackNormalizedCenter = CGPoint(
-                    x: centerInDoc.x / documentView.bounds.width,
-                    y: centerInDoc.y / documentView.bounds.height
-                )
-            } else {
-                fallbackNormalizedCenter = nil
-            }
+        let centerY = isFlipped ? (bounds.minY + topContentInset + bounds.maxY) / 2 : (bounds.minY + bounds.maxY - topContentInset) / 2
+        let centerInSelf = CGPoint(x: bounds.midX, y: centerY)
+        let anchorPage = page(for: centerInSelf, nearest: true)
+        let anchorPagePoint = anchorPage.map { convert(centerInSelf, to: $0) }
+        let fallbackNormalizedCenter: CGPoint? = documentView.flatMap { dv in
+            guard dv.bounds.width > 0, dv.bounds.height > 0 else { return nil }
+            let p = dv.convert(centerInSelf, from: self)
+            return CGPoint(x: p.x / dv.bounds.width, y: p.y / dv.bounds.height)
         }
 
-        if isReduceMotionEnabled || duration <= 0 || abs(targetScale - currentScale) <= 0.001 {
-            stopZoomTimers()
-            zoomAnimation = nil
-            documentView?.enclosingScrollView?.contentView.layer?.removeAnimation(forKey: "annotview.gpuZoom")
-            scaleFactor = targetScale
-            recenterZoomAnchor(
-                page: anchorPage,
-                pagePoint: anchorPagePoint,
-                fallbackNormalizedCenter: fallbackNormalizedCenter
-            )
-            popoverCoordinator.reposition()
-            return
-        }
+        let clipView = documentView?.enclosingScrollView?.contentView
+        let presentedScale: CGFloat = {
+            guard let layer = clipView?.layer, layer.animation(forKey: "annotview.gpuZoom") != nil,
+                  let m11 = layer.presentation()?.sublayerTransform.m11,
+                  m11.isFinite, m11 > 0.05, m11 < 20 else { return 1 }
+            return m11
+        }()
 
-        // Commit the final PDFKit scaleFactor ONCE so PDFKit never re-rasterizes
-        // pages 60–120 times per second on the CPU; then animate the transition
-        // 100% on the GPU via a CoreAnimation transform on the clip view layer.
-        stopZoomTimers()
-        zoomAnimation = nil
-
-        let fromRatio = currentScale / targetScale
         scaleFactor = targetScale
-        recenterZoomAnchor(
-            page: anchorPage,
-            pagePoint: anchorPagePoint,
-            fallbackNormalizedCenter: fallbackNormalizedCenter
-        )
+        recenterZoomAnchor(page: anchorPage, pagePoint: anchorPagePoint, fallbackNormalizedCenter: fallbackNormalizedCenter)
         popoverCoordinator.reposition()
 
-        guard let clipView = documentView?.enclosingScrollView?.contentView else { return }
-        clipView.wantsLayer = true
-        guard let layer = clipView.layer else { return }
-
-        let center = CGPoint(x: clipView.bounds.width / 2, y: clipView.bounds.height / 2)
-        var startTransform = CATransform3DIdentity
-        startTransform = CATransform3DTranslate(startTransform, center.x, center.y, 0)
-        startTransform = CATransform3DScale(startTransform, fromRatio, fromRatio, 1)
-        startTransform = CATransform3DTranslate(startTransform, -center.x, -center.y, 0)
-
-        let anim = CABasicAnimation(keyPath: "sublayerTransform")
-        anim.fromValue = NSValue(caTransform3D: startTransform)
-        anim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        anim.duration = duration
-        anim.timingFunction = ReaderMotion.easeOutTimingFunction()
-        anim.isRemovedOnCompletion = true
-        layer.add(anim, forKey: "annotview.gpuZoom")
-    }
-
-    func stepZoomAnimation(at now: CFTimeInterval = CACurrentMediaTime()) {
-        guard let state = zoomAnimation else {
-            stopZoomTimers()
+        if isReduceMotionEnabled || duration <= 0 || abs(targetScale - currentScale) <= 0.001 {
+            clipView?.layer?.removeAnimation(forKey: "annotview.gpuZoom")
             return
         }
-        let elapsed = max(0, now - state.startTime)
-        let progress = min(1.0, elapsed / max(state.duration, 1e-4))
-        // Smooth cubic ease-out matching ReaderMotion's snappy deceleration.
-        let eased = 1.0 - pow(1.0 - progress, 3.0)
-        let nextScale = state.startScale + (state.targetScale - state.startScale) * CGFloat(eased)
-
-        scaleFactor = nextScale
-        recenterZoomAnchor(
-            page: state.anchorPage,
-            pagePoint: state.anchorPagePoint,
-            fallbackNormalizedCenter: state.fallbackNormalizedCenter
-        )
-
-        if progress >= 1.0 {
-            stopZoomTimers()
-            zoomAnimation = nil
-            scaleFactor = state.targetScale
-            recenterZoomAnchor(
-                page: state.anchorPage,
-                pagePoint: state.anchorPagePoint,
-                fallbackNormalizedCenter: state.fallbackNormalizedCenter
-            )
-        }
+        guard let clipView else { return }
+        clipView.wantsLayer = true
+        guard let layer = clipView.layer else { return }
+        let fromRatio = (currentScale * presentedScale) / targetScale
+        let anim = ReaderMotion.criticallyDampedSpringAnimation(keyPath: "sublayerTransform", duration: duration)
+        anim.fromValue = NSValue(caTransform3D: .centeredScale(in: CGRect(origin: .zero, size: clipView.bounds.size), scale: fromRatio))
+        anim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        layer.add(anim, forKey: "annotview.gpuZoom")
     }
 
     func cancelZoomAnimation() {
         documentView?.enclosingScrollView?.contentView.layer?.removeAnimation(forKey: "annotview.gpuZoom")
-        guard zoomAnimation != nil || zoomDisplayLink != nil || zoomFallbackTimer != nil else { return }
-        stopZoomTimers()
-        zoomAnimation = nil
     }
 
-    private func recenterZoomAnchor(
-        page: PDFPage?,
-        pagePoint: CGPoint?,
-        fallbackNormalizedCenter: CGPoint?
-    ) {
-        if let page, let pagePoint,
-           let origin = centeredOrigin(forPagePoint: pagePoint, on: page) {
+    private func recenterZoomAnchor(page: PDFPage?, pagePoint: CGPoint?, fallbackNormalizedCenter: CGPoint?) {
+        if let page, let pagePoint, let origin = centeredOrigin(forPagePoint: pagePoint, on: page) {
             applyScrollOrigin(origin)
             return
         }
         guard let documentView, let normalized = fallbackNormalizedCenter else { return }
-        let visibleSize = documentView.enclosingScrollView?.contentView.bounds.size
-            ?? documentView.visibleRect.size
-        let targetInDoc = CGPoint(
-            x: normalized.x * documentView.bounds.width,
-            y: normalized.y * documentView.bounds.height
-        )
-        let targetY: CGFloat
-        if documentView.isFlipped {
-            targetY = targetInDoc.y - (visibleSize.height + topContentInset) / 2
-        } else {
-            targetY = targetInDoc.y - (visibleSize.height - topContentInset) / 2
-        }
-        applyScrollOrigin(
-            constrainedScrollOrigin(CGPoint(x: targetInDoc.x - visibleSize.width / 2, y: targetY))
-        )
+        let pt = CGPoint(x: normalized.x * documentView.bounds.width, y: normalized.y * documentView.bounds.height)
+        applyScrollOrigin(centeredScrollOrigin(forDocumentPoint: pt, in: documentView))
     }
 
-    private func startZoomDriverIfNeeded() {
-        guard zoomDisplayLink == nil && zoomFallbackTimer == nil else { return }
-        if window != nil {
-            let proxy = DisplayLinkProxy { [weak self] now in
-                self?.stepZoomAnimation(at: now)
-            }
-            let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
-            link.add(to: .main, forMode: .common)
-            zoomDisplayLink = link
-        } else {
-            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.stepZoomAnimation()
-                }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            zoomFallbackTimer = timer
-        }
-    }
+    // MARK: - Hit Testing & Text Probes
 
-    private func stopZoomTimers() {
-        zoomDisplayLink?.invalidate()
-        zoomDisplayLink = nil
-        zoomFallbackTimer?.invalidate()
-        zoomFallbackTimer = nil
-    }
+    func cancelPendingHoverPresentation() { interactionController.cancelPendingHoverPresentation() }
 
-    func cancelPendingHoverPresentation() {
-        interactionController.cancelPendingHoverPresentation()
+    private func annotationTarget(atScreenPoint screenPoint: CGPoint) -> (annotation: Annotation, page: PDFPage)? {
+        guard let window else { return nil }
+        return annotationTarget(at: convert(window.convertPoint(fromScreen: screenPoint), from: nil))
     }
 
     func mouseIsInsideAnnotation(_ annotationID: UUID, at screenPoint: CGPoint) -> Bool {
-        guard let window else { return false }
-        let windowPoint = window.convertPoint(fromScreen: screenPoint)
-        let viewPoint = convert(windowPoint, from: nil)
-        return annotationTarget(at: viewPoint)?.annotation.id == annotationID
+        annotationTarget(atScreenPoint: screenPoint)?.annotation.id == annotationID
     }
 
-    /// ID of the comment-bearing annotation under a screen point, if any.
-    /// Hovering such an annotation will present (or crossfade to) its preview.
     func commentableAnnotationID(at screenPoint: CGPoint) -> UUID? {
-        guard let window else { return nil }
-        let windowPoint = window.convertPoint(fromScreen: screenPoint)
-        let viewPoint = convert(windowPoint, from: nil)
-        guard let target = annotationTarget(at: viewPoint),
-              target.annotation.hasCommentText else { return nil }
+        guard let target = annotationTarget(atScreenPoint: screenPoint), target.annotation.hasCommentText else { return nil }
         return target.annotation.id
     }
 
-    /// Acrobat's Insert Text caret snaps to the baseline of the line under the
-    /// cursor: the exact click height within the line is ignored, and descenders
-    /// must not pull the marker down. Character boxes share one baseline, so the
-    /// line baseline is the highest character bottom found along the line.
+    /// Snaps Insert Text carets to the visual baseline of the line under the cursor so descenders don't pull the caret down.
     func insertionPoint(for pagePoint: CGPoint, on page: PDFPage) -> CGPoint? {
-        if let anchorIndex = resolvedCharacterIndex(for: pagePoint, on: page) {
-            let anchor = page.characterBounds(at: anchorIndex)
-            let baseline = visualBaseline(anchoredAt: anchorIndex, anchor: anchor, on: page)
-            return CGPoint(x: pagePoint.x, y: baseline)
+        func baseline(at probe: CGPoint, requireHit: Bool) -> CGFloat? {
+            let idx = page.characterIndex(at: probe)
+            guard idx != NSNotFound else { return nil }
+            let anchor = page.characterBounds(at: idx)
+            guard anchor.width > 0, anchor.height > 0,
+                  !requireHit || anchor.insetBy(dx: -4, dy: -4).contains(probe) else { return nil }
+            return visualBaseline(anchoredAt: idx, anchor: anchor, on: page)
         }
-        guard let lineSelection = page.selectionForLine(at: pagePoint) else { return nil }
-        let lineBounds = lineSelection.bounds(for: page)
-        guard lineBounds.width > 0, lineBounds.height > 0,
-              lineBounds.insetBy(dx: -4, dy: -4).contains(pagePoint) else {
-            return nil
-        }
-
-        let probeY = lineBounds.midY
-        let clampedX = min(max(pagePoint.x, lineBounds.minX), lineBounds.maxX)
-        let maxRadius = max(24, lineBounds.width)
-        var distance: CGFloat = 0
-        while distance <= maxRadius {
-            let candidates = distance == 0 ? [clampedX] : [clampedX - distance, clampedX + distance]
-            for x in candidates {
-                let probePoint = CGPoint(x: min(max(x, lineBounds.minX), lineBounds.maxX), y: probeY)
-                let index = page.characterIndex(at: probePoint)
-                guard index != NSNotFound else { continue }
-                let anchor = page.characterBounds(at: index)
-                guard anchor.width > 0, anchor.height > 0 else { continue }
-                let baseline = visualBaseline(anchoredAt: index, anchor: anchor, on: page)
-                return CGPoint(x: pagePoint.x, y: baseline)
+        if let y = baseline(at: pagePoint, requireHit: true) { return CGPoint(x: pagePoint.x, y: y) }
+        guard let line = page.selectionForLine(at: pagePoint)?.bounds(for: page),
+              line.width > 0, line.height > 0, line.insetBy(dx: -4, dy: -4).contains(pagePoint) else { return nil }
+        let clampedX = min(max(pagePoint.x, line.minX), line.maxX)
+        for distance in stride(from: CGFloat(0), through: max(24, line.width), by: 6) {
+            for x in (distance == 0 ? [clampedX] : [clampedX - distance, clampedX + distance]) {
+                if let y = baseline(at: CGPoint(x: min(max(x, line.minX), line.maxX), y: line.midY), requireHit: false) {
+                    return CGPoint(x: pagePoint.x, y: y)
+                }
             }
-            distance += 6
         }
-        return CGPoint(x: pagePoint.x, y: lineBounds.minY)
-    }
-
-    private func resolvedCharacterIndex(for pagePoint: CGPoint, on page: PDFPage) -> Int? {
-        let index = page.characterIndex(at: pagePoint)
-        guard index != NSNotFound else { return nil }
-        let bounds = page.characterBounds(at: index)
-        guard bounds.width > 0, bounds.height > 0,
-              bounds.insetBy(dx: -4, dy: -4).contains(pagePoint) else {
-            return nil
-        }
-        return index
+        return CGPoint(x: pagePoint.x, y: line.minY)
     }
 
     private func visualBaseline(anchoredAt characterIndex: Int, anchor: CGRect, on page: PDFPage) -> CGFloat {
-        let text = page.string ?? ""
-        let span = 80
-        let firstIndex = max(0, characterIndex - span)
-        let lastIndex = min(max(0, text.count - 1), characterIndex + span)
+        let count = (page.string ?? "").count
+        let first = max(0, characterIndex - 80), last = min(max(0, count - 1), characterIndex + 80)
         var samples: [(minY: CGFloat, height: CGFloat)] = []
         var maxHeight: CGFloat = 0
-
-        for index in firstIndex...lastIndex {
-            let bounds = page.characterBounds(at: index)
-            guard bounds.width > 0, bounds.height > 0 else { continue }
-            // Keep only characters on the same visual line as the anchor.
-            let verticalOverlap = min(anchor.maxY, bounds.maxY) - max(anchor.minY, bounds.minY)
-            guard verticalOverlap > 0 else { continue }
-            samples.append((bounds.minY, bounds.height))
-            maxHeight = max(maxHeight, bounds.height)
+        for index in first...last {
+            let b = page.characterBounds(at: index)
+            guard b.width > 0, b.height > 0, min(anchor.maxY, b.maxY) > max(anchor.minY, b.minY) else { continue }
+            samples.append((b.minY, b.height))
+            maxHeight = max(maxHeight, b.height)
         }
-
-        let fullBodyMinYs = samples
-            .filter { $0.height >= maxHeight * 0.55 }
-            .map(\.minY)
-            .sorted()
-        guard !fullBodyMinYs.isEmpty else { return anchor.minY }
-        let index = min(fullBodyMinYs.count - 1, (fullBodyMinYs.count * 3) / 4)
-        return fullBodyMinYs[index]
+        let bodyMinYs = samples.filter { $0.height >= maxHeight * 0.55 }.map(\.minY).sorted()
+        guard !bodyMinYs.isEmpty else { return anchor.minY }
+        return bodyMinYs[min(bodyMinYs.count - 1, (bodyMinYs.count * 3) / 4)]
     }
 
     private func isOverText(on page: PDFPage, at pagePoint: CGPoint) -> Bool {
         let pageID = ObjectIdentifier(page)
         let now = CACurrentMediaTime()
-        if let cached = lastTextProbe,
-           cached.pageID == pageID {
-            let dx = pagePoint.x - cached.pagePoint.x
-            let dy = pagePoint.y - cached.pagePoint.y
+        if let cached = lastTextProbe, cached.pageID == pageID {
+            let dx = pagePoint.x - cached.pagePoint.x, dy = pagePoint.y - cached.pagePoint.y
             let distSq = dx * dx + dy * dy
-            if distSq <= 1.0 || (distSq <= 4.0 && now - cached.timestamp < 0.016) {
-                return cached.isOverText
-            }
+            if distSq <= 1 || (distSq <= 4 && now - cached.timestamp < 0.016) { return cached.isOverText }
         }
-
-        let result: Bool
-        let characterIndex = page.characterIndex(at: pagePoint)
-        if characterIndex != NSNotFound && page.characterBounds(at: characterIndex).insetBy(dx: -0.5, dy: -0.5).contains(pagePoint) {
-            result = true
-        } else if let lineSelection = page.selectionForLine(at: pagePoint) {
-            if lineSelection.bounds(for: page).insetBy(dx: -1, dy: -1).contains(pagePoint) {
-                result = true
-            } else if let wordSelection = page.selectionForWord(at: pagePoint),
-                      wordSelection.bounds(for: page).insetBy(dx: -1, dy: -1).contains(pagePoint) {
-                result = true
-            } else {
-                result = false
-            }
-        } else {
-            result = false
-        }
-
-        lastTextProbe = (pageID: pageID, pagePoint: pagePoint, isOverText: result, timestamp: now)
+        let charIndex = page.characterIndex(at: pagePoint)
+        let result = (charIndex != NSNotFound && page.characterBounds(at: charIndex).insetBy(dx: -0.5, dy: -0.5).contains(pagePoint))
+            || (page.selectionForLine(at: pagePoint).map {
+                $0.bounds(for: page).insetBy(dx: -1, dy: -1).contains(pagePoint)
+                    || (page.selectionForWord(at: pagePoint)?.bounds(for: page).insetBy(dx: -1, dy: -1).contains(pagePoint) ?? false)
+            } ?? false)
+        lastTextProbe = (pageID, pagePoint, result, now)
         return result
     }
 
-    func liveAnnotation(id: UUID, fallback: Annotation) -> Annotation {
-        liveAnnotationIfPresent(id: id) ?? fallback
-    }
-
-    private func liveAnnotationIfPresent(id: UUID) -> Annotation? {
-        overlayAnnotations.values.joined().first(where: { $0.id == id })
-    }
+    func liveAnnotation(id: UUID, fallback: Annotation) -> Annotation { liveAnnotationIfPresent(id: id) ?? fallback }
+    private func liveAnnotationIfPresent(id: UUID) -> Annotation? { overlayAnnotations.values.joined().first { $0.id == id } }
 
     private func annotationTarget(at viewPoint: CGPoint) -> (annotation: Annotation, page: PDFPage)? {
         guard let page = page(for: viewPoint, nearest: false) else { return nil }
-        let pagePoint = convert(viewPoint, to: page)
-        return annotationTarget(on: page, at: pagePoint)
+        return annotationTarget(on: page, at: convert(viewPoint, to: page))
     }
 
-    private func annotationTarget(
-        on page: PDFPage,
-        at pagePoint: CGPoint
-    ) -> (annotation: Annotation, page: PDFPage)? {
-        guard let document,
-              let pageIndex = document.validPageIndex(for: page) else { return nil }
-        guard let annotation = overlayAnnotations[pageIndex]?.last(where: {
-            AnnotationOverlayRenderer.contains(pagePoint, in: $0)
-        }) else { return nil }
-        return (annotation, page)
-    }
-
-    private func reconcileAnnotationInteraction() {
-        let availableIDs = Set(overlayAnnotations.values.joined().map(\.id))
-        interactionController.reconcile(availableAnnotationIDs: availableIDs)
-        popoverCoordinator.reconcile(availableAnnotationIDs: availableIDs)
+    private func annotationTarget(on page: PDFPage, at pagePoint: CGPoint) -> (annotation: Annotation, page: PDFPage)? {
+        guard let pageIndex = document?.validPageIndex(for: page),
+              let pageAnnotations = overlayAnnotations[pageIndex], !pageAnnotations.isEmpty else { return nil }
+        let matched: Annotation?
+        if pageAnnotations.count >= 8 {
+            let index = hitIndexByPage[pageIndex] ?? {
+                let built = AnnotationSpatialIndex(annotations: pageAnnotations)
+                hitIndexByPage[pageIndex] = built
+                return built
+            }()
+            matched = index.hitTest(pagePoint, in: pageAnnotations)
+        } else {
+            matched = pageAnnotations.last { AnnotationOverlayRenderer.contains(pagePoint, in: $0) }
+        }
+        return matched.map { ($0, page) }
     }
 
     private func addMenuItem(_ title: String, action: Selector, to menu: NSMenu) {
@@ -1521,6 +989,8 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         item.target = self
         menu.addItem(item)
     }
+
+    // MARK: - Markup Commands
 
     @discardableResult
     func createMarkupFromActiveSelection(kind: Annotation.Kind) -> Bool {
@@ -1530,52 +1000,20 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
         return true
     }
 
-    // Selection commands never arm a persistent tool. Choosing a tool remains
-    // a separate menu/toolbar action, even when there is no selected text.
-    @objc func applyHighlightToSelection(_ sender: Any?) {
-        createMarkupFromActiveSelection(kind: .highlight)
-    }
-
-    @objc func applyUnderlineToSelection(_ sender: Any?) {
-        createMarkupFromActiveSelection(kind: .underline)
-    }
-
-    @objc func applyStrikethroughToSelection(_ sender: Any?) {
-        createMarkupFromActiveSelection(kind: .strikeout)
-    }
-
-    @objc func highlightSelection(_ sender: Any?) {
-        if !createMarkupFromActiveSelection(kind: .highlight) {
-            annotationTool = .highlight
-            NotificationCenter.default.post(
-                name: .annotViewToolDidChange,
-                object: self,
-                userInfo: ["tool": AnnotationTool.highlight]
-            )
+    private func markupOrArmTool(kind: Annotation.Kind, tool: AnnotationTool) {
+        if !createMarkupFromActiveSelection(kind: kind) {
+            annotationTool = tool
+            NotificationCenter.default.post(name: .annotViewToolDidChange, object: self, userInfo: ["tool": tool])
         }
     }
 
-    @objc func underlineSelection(_ sender: Any?) {
-        if !createMarkupFromActiveSelection(kind: .underline) {
-            annotationTool = .underline
-            NotificationCenter.default.post(
-                name: .annotViewToolDidChange,
-                object: self,
-                userInfo: ["tool": AnnotationTool.underline]
-            )
-        }
-    }
+    @objc func applyHighlightToSelection(_ sender: Any?) { createMarkupFromActiveSelection(kind: .highlight) }
+    @objc func applyUnderlineToSelection(_ sender: Any?) { createMarkupFromActiveSelection(kind: .underline) }
+    @objc func applyStrikethroughToSelection(_ sender: Any?) { createMarkupFromActiveSelection(kind: .strikeout) }
 
-    @objc func strikeoutSelection(_ sender: Any?) {
-        if !createMarkupFromActiveSelection(kind: .strikeout) {
-            annotationTool = .strikeout
-            NotificationCenter.default.post(
-                name: .annotViewToolDidChange,
-                object: self,
-                userInfo: ["tool": AnnotationTool.strikeout]
-            )
-        }
-    }
+    @objc func highlightSelection(_ sender: Any?) { markupOrArmTool(kind: .highlight, tool: .highlight) }
+    @objc func underlineSelection(_ sender: Any?) { markupOrArmTool(kind: .underline, tool: .underline) }
+    @objc func strikeoutSelection(_ sender: Any?) { markupOrArmTool(kind: .strikeout, tool: .strikeout) }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
@@ -1591,5 +1029,4 @@ final class AnnotationPDFView: PDFView, @preconcurrency PDFPageOverlayViewProvid
             return true
         }
     }
-
 }

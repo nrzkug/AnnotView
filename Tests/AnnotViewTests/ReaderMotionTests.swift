@@ -204,5 +204,136 @@ struct ReaderMotionTests {
         let duration: TimeInterval = 0.42
         let expectedK = 7.0 * log(2.0) / duration
         #expect(abs(ViewportGlideMath.decayRate(duration: duration) - expectedK) < 1e-12)
+        #expect(abs(ViewportGlideMath.deadline(for: duration) - duration * 1.5) < 1e-12)
+    }
+
+    @Test
+    func criticallyDampedGlideFinishesByHardDeadlineEvenForLargeJump() {
+        var glide = CriticallyDampedGlide()
+        let target = CGPoint(x: 0, y: 10_000)
+        glide.start(from: .zero, to: target, duration: ReaderMotion.panel)
+
+        let beforeDeadline = glide.sample(at: ReaderMotion.panel * 0.5)
+        #expect(!beforeDeadline.isFinished)
+
+        let atDeadline = glide.sample(at: ViewportGlideMath.deadline(for: ReaderMotion.panel))
+        #expect(atDeadline.isFinished)
+        #expect(atDeadline.point == target)
+        #expect(atDeadline.velocity == .zero)
+    }
+
+    @Test
+    func springValueConvergesWithoutOvershootAndPreservesVelocityOnRetarget() {
+        let freq = ReaderMotion.settleFrequency(for: ReaderMotion.normal)
+        var spring = SpringValue(value: 0, now: 0)
+        spring.step(target: 100, now: 0, frequency: freq)
+
+        var previous = 0.0
+        for step in 1...8 {
+            let t = Double(step) * (1.0 / 120.0)
+            let value = spring.step(target: 100, now: t, frequency: freq)
+            #expect(value >= previous - 1e-9)
+            #expect(value <= 100.0 + 1e-6)
+            previous = value
+        }
+        let velocityBeforeRetarget = spring.velocity
+        #expect(velocityBeforeRetarget > 0)
+
+        // Retarget mid-flight: velocity must carry over without resetting to zero.
+        let retargetTime = 8.0 / 120.0
+        _ = spring.step(target: 220, now: retargetTime, frequency: freq)
+        #expect(abs(spring.velocity - velocityBeforeRetarget) < 1e-9)
+
+        // Settle well past duration.
+        let settled = spring.step(target: 220, now: retargetTime + 2.0, frequency: freq)
+        #expect(settled == 220)
+        #expect(!spring.isMoving)
+
+        // Unit spring uses 100x finer stopping thresholds.
+        var unit = SpringValue(value: 0, now: 0, isUnit: true)
+        unit.step(target: 1.0, now: 0, frequency: freq)
+        let midUnit = unit.step(target: 1.0, now: 0.05, frequency: freq)
+        #expect(midUnit > 0.1 && midUnit < 0.99)
+        #expect(unit.isMoving)
+    }
+
+    @Test
+    func asymmetricFadeArrivesFastReleasesSoftlyAndReversesMidFlight() {
+        var fade = AsymmetricFade(initial: 0, now: 0)
+        // Start fade-in at t = 0 (65ms duration).
+        #expect(fade.step(visible: true, now: 0, animate: true) == 0)
+        let midIn = fade.step(visible: true, now: ReaderMotion.fadeIn / 2.0, animate: true)
+        // Cubic ease-out at t=0.5 is 1 - 0.5^3 = 0.875.
+        #expect(abs(midIn - 0.875) < 1e-6)
+        let doneIn = fade.step(visible: true, now: ReaderMotion.fadeIn, animate: true)
+        #expect(doneIn == 1.0)
+        #expect(!fade.isMoving)
+
+        // Start fade-out at t = 1.0 (140ms duration).
+        #expect(fade.step(visible: false, now: 1.0, animate: true) == 1.0)
+        let midOut = fade.step(visible: false, now: 1.0 + ReaderMotion.fadeOut / 2.0, animate: true)
+        #expect(abs(midOut - 0.125) < 1e-6)
+
+        // Reverse back to visible mid-fade without snapping to 0 or 1.
+        let reversedStart = fade.step(visible: true, now: 1.0 + ReaderMotion.fadeOut / 2.0, animate: true)
+        #expect(abs(reversedStart - midOut) < 1e-6)
+        let reversedDone = fade.step(visible: true, now: 1.0 + ReaderMotion.fadeOut / 2.0 + ReaderMotion.fadeIn, animate: true)
+        #expect(reversedDone == 1.0)
+
+        // Unanimated snap.
+        let snapped = fade.step(visible: false, now: 2.0, animate: false)
+        #expect(snapped == 0.0)
+        #expect(fade.isGone)
+    }
+
+    @Test
+    func wheelScrollSpringGlidesNotchesAndSumsToExactDelta() {
+        var wheel = WheelScrollSpring()
+        wheel.turn(dx: 0, dy: 120, at: 0)
+        #expect(wheel.isMoving)
+
+        var totalY: CGFloat = 0
+        var steps = 0
+        var t = 0.0
+        while wheel.isMoving && steps < 300 {
+            t += 1.0 / 120.0
+            let res = wheel.step(at: t, animate: true)
+            #expect(res.delta.y >= -1e-6)
+            totalY += res.delta.y
+            steps += 1
+        }
+        #expect(!wheel.isMoving)
+        #expect(steps > 3)
+        #expect(abs(totalY - 120.0) < 0.5)
+
+        // Instant flush when animate == false (Reduce Motion).
+        wheel.turn(dx: -40, dy: 80, at: 5.0)
+        let instant = wheel.step(at: 5.0, animate: false)
+        #expect(!instant.isMoving)
+        #expect(abs(instant.delta.x + 40) < 1e-6)
+        #expect(abs(instant.delta.y - 80) < 1e-6)
+    }
+
+    @Test
+    func easingCurvesAndCASpringFactoriesMatchIncipitSpec() {
+        #expect(ReaderMotion.smoothstep(0) == 0)
+        #expect(ReaderMotion.smoothstep(0.5) == 0.5)
+        #expect(ReaderMotion.smoothstep(1) == 1)
+
+        #expect(ReaderMotion.glideEase(0) == 0)
+        #expect(abs(ReaderMotion.glideEase(0.5) - 0.875) < 1e-9)
+        #expect(ReaderMotion.glideEase(1) == 1)
+
+        #expect(ReaderMotion.settleEase(0) == 0)
+        #expect(ReaderMotion.settleEase(0.7) > 1.0) // subtle overshoot before landing at 1
+        #expect(ReaderMotion.settleEase(1) == 1)
+
+        let glideSpring = ReaderMotion.criticallyDampedSpringAnimation(keyPath: "opacity", duration: ReaderMotion.normal)
+        let expectedCriticalDamping = 2.0 * sqrt(Double(glideSpring.stiffness))
+        #expect(abs(Double(glideSpring.damping) - expectedCriticalDamping) < 1e-4)
+
+        let settleSpring = ReaderMotion.settleSpringAnimation(keyPath: "transform", duration: ReaderMotion.normal)
+        let expectedSettleDamping = 2.0 * 0.75 * sqrt(Double(settleSpring.stiffness))
+        #expect(abs(Double(settleSpring.damping) - expectedSettleDamping) < 1e-4)
     }
 }

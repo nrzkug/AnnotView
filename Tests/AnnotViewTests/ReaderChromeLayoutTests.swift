@@ -28,8 +28,9 @@ struct ReaderChromeLayoutTests {
         let viewport = view.convert(scroll.bounds, from: scroll)
         #expect(abs(viewport.maxY - view.bounds.maxY) < 1)
         #expect(abs(viewport.height - view.bounds.height) < 1)
-        #expect(scroll.contentInsets.top == 52)
-        #expect(scroll.scrollerInsets.top == -52)
+        #expect(scroll.contentInsets.top == 0)
+        #expect(scroll.scrollerInsets.top == 0)
+        #expect(scroll.contentView.contentInsets.top == 52)
         if let scroller = scroll.verticalScroller {
             let track = view.convert(scroller.bounds, from: scroller)
             #expect(abs(track.maxY - view.bounds.maxY) < 1)
@@ -44,9 +45,76 @@ struct ReaderChromeLayoutTests {
         // introducing a second reserved band above the scroll view.
         view.topContentInset = 0
         view.layoutSubtreeIfNeeded()
-        #expect(scroll.contentInsets.top == 0)
+        #expect(scroll.contentView.contentInsets.top == 0)
         #expect(!view.isWindowDragPoint(dragPoint))
         #expect(abs(view.convert(scroll.bounds, from: scroll).height - view.bounds.height) < 1)
+    }
+
+    @Test @MainActor
+    func overlayScrollerExtendsToTopWhenInspectorIsCollapsedInWindow() throws {
+        let image = NSImage(size: NSSize(width: 612, height: 792))
+        image.lockFocus()
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: image.size).fill()
+        image.unlockFocus()
+        let document = PDFDocument()
+        for index in 0..<3 {
+            document.insert(try #require(PDFPage(image: image)), at: index)
+        }
+
+        let pdfView = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 800, height: 700))
+        pdfView.autoresizingMask = [.width, .height]
+        pdfView.displayMode = .singlePageContinuous
+        pdfView.document = document
+        pdfView.scaleFactor = 1
+
+        let splitVC = NSSplitViewController()
+        let sidebarVC = NSViewController()
+        sidebarVC.view = NSView()
+        let mainVC = NSViewController()
+        mainVC.view = pdfView
+        let inspectorVC = NSViewController()
+        inspectorVC.view = NSView()
+
+        let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
+        let mainItem = NSSplitViewItem(viewController: mainVC)
+        let inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorVC)
+        inspectorItem.isCollapsed = true
+        for item in [sidebarItem, mainItem, inspectorItem] {
+            item.allowsFullHeightLayout = true
+            item.automaticallyAdjustsSafeAreaInsets = false
+            splitVC.addSplitViewItem(item)
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.toolbarStyle = .unified
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.contentViewController = splitVC
+        window.toolbar = NSToolbar(identifier: "ReaderChromeLayoutTests.scroller")
+        defer { window.close() }
+
+        window.layoutIfNeeded()
+        let topInset = max(window.contentView?.safeAreaInsets.top ?? 52, 52)
+        pdfView.topContentInset = topInset
+        let scroll = try #require(pdfView.documentView?.enclosingScrollView)
+        scroll.tile()
+        window.layoutIfNeeded()
+
+        let scroller = try #require(scroll.verticalScroller)
+        // With the inspector collapsed, the scroller must reach the top of the window
+        // (clearing only the window corner radius, never pushed down by `topInset`).
+        #expect(scroller.frame.minY < topInset * 0.5)
+        #expect(scroll.contentView.contentInsets.top == topInset)
+        let topOrigin = scroll.contentView.constrainBoundsRect(
+            NSRect(x: 0, y: -9_999, width: scroll.contentView.bounds.width, height: scroll.contentView.bounds.height)
+        ).origin
+        #expect(abs(topOrigin.y - (-topInset)) < 1)
     }
 
     @Test @MainActor
@@ -270,6 +338,61 @@ struct ReaderChromeLayoutTests {
         controller.viewDidAppear()
         defer { window.close() }
 
+        let toolbar = try #require(window.toolbar)
+        let identifiers = toolbar.items.map(\.itemIdentifier)
+        #expect(identifiers == [
+            NSToolbarItem.Identifier("annotview.sidebar"),
+            .sidebarTrackingSeparator,
+            .flexibleSpace,
+            NSToolbarItem.Identifier("annotview.annotationColor"),
+            NSToolbarItem.Identifier("annotview.annotationTools"),
+            .inspectorTrackingSeparator,
+            .flexibleSpace,
+            NSToolbarItem.Identifier("annotview.annotationFilter"),
+            NSToolbarItem.Identifier("annotview.inspector"),
+        ])
+
+        let filterItem = try #require(controller.filterToolbarItem)
+        #expect(!filterItem.isHidden)
+        #expect(filterItem.isBordered)
+        #expect(!filterItem.showsIndicator)
+        #expect(filterItem.image != nil)
+        #expect(filterItem.menu.items.count == 2 + Annotation.Status.selectableCases.count)
+
+        // Collapsing the inspector removes inspector-scoped toolbar items so the
+        // toggle stays flush against the window's trailing edge without a phantom gap.
+        controller.update(
+            sidebar: EmptyView(),
+            main: EmptyView(),
+            inspector: EmptyView(),
+            tools: EmptyView(),
+            sidebarVisible: true,
+            inspectorVisible: false,
+            annotationTool: .selection,
+            colorRevision: 0
+        )
+        #expect(toolbar.items.map(\.itemIdentifier) == [
+            NSToolbarItem.Identifier("annotview.sidebar"),
+            .sidebarTrackingSeparator,
+            .flexibleSpace,
+            NSToolbarItem.Identifier("annotview.annotationColor"),
+            NSToolbarItem.Identifier("annotview.annotationTools"),
+            NSToolbarItem.Identifier("annotview.inspector"),
+        ])
+
+        // Re-expanding the inspector restores the tracking separator and filter item.
+        controller.update(
+            sidebar: EmptyView(),
+            main: EmptyView(),
+            inspector: EmptyView(),
+            tools: EmptyView(),
+            sidebarVisible: true,
+            inspectorVisible: true,
+            annotationTool: .selection,
+            colorRevision: 0
+        )
+        #expect(toolbar.items.map(\.itemIdentifier) == identifiers)
+
         let item = try #require(controller.colorToolbarItem)
 
         // Selection tool hides the native NSMenuToolbarItem cleanly.
@@ -325,5 +448,178 @@ struct ReaderChromeLayoutTests {
         ReaderCommands.toggleInspector(in: chrome, reduceMotion: true)
         #expect(chrome.thumbnailSidebarIsPresented)
         #expect(chrome.inspectorIsPresented)
+    }
+
+    @Test @MainActor
+    func documentWindowHostsSplitViewControllerDirectlyWithoutOuterHostingView() throws {
+        let doc = AnnotPDFDocument()
+        let windowController = AnnotDocumentWindowController(document: doc)
+        let window = try #require(windowController.window)
+        defer { window.close() }
+
+        #expect(window.contentViewController is NSSplitViewController)
+        let contentViewClassName = window.contentView.map { NSStringFromClass(type(of: $0)) } ?? ""
+        #expect(!contentViewClassName.contains("NSHostingView"))
+    }
+
+    @Test @MainActor
+    func rapidInspectorCollapseExpandAndFilterTogglingNeverCrashesOrDesyncsToolbar() async throws {
+        var sidebarVisible = true
+        var inspectorVisible = false
+        var hasAnnotations = false
+        var statusFilter: Annotation.Status? = nil
+
+        let collapsedIDs: [NSToolbarItem.Identifier] = [
+            NSToolbarItem.Identifier("annotview.sidebar"),
+            .sidebarTrackingSeparator,
+            .flexibleSpace,
+            NSToolbarItem.Identifier("annotview.annotationColor"),
+            NSToolbarItem.Identifier("annotview.annotationTools"),
+            NSToolbarItem.Identifier("annotview.inspector"),
+        ]
+        let expandedNoAnnotationsIDs: [NSToolbarItem.Identifier] = [
+            NSToolbarItem.Identifier("annotview.sidebar"),
+            .sidebarTrackingSeparator,
+            .flexibleSpace,
+            NSToolbarItem.Identifier("annotview.annotationColor"),
+            NSToolbarItem.Identifier("annotview.annotationTools"),
+            .inspectorTrackingSeparator,
+            .flexibleSpace,
+            NSToolbarItem.Identifier("annotview.inspector"),
+        ]
+        let expandedWithAnnotationsIDs: [NSToolbarItem.Identifier] = [
+            NSToolbarItem.Identifier("annotview.sidebar"),
+            .sidebarTrackingSeparator,
+            .flexibleSpace,
+            NSToolbarItem.Identifier("annotview.annotationColor"),
+            NSToolbarItem.Identifier("annotview.annotationTools"),
+            .inspectorTrackingSeparator,
+            .flexibleSpace,
+            NSToolbarItem.Identifier("annotview.annotationFilter"),
+            NSToolbarItem.Identifier("annotview.inspector"),
+        ]
+
+        weak var weakController: ReaderSplitViewController<EmptyView, EmptyView, EmptyView, EmptyView>?
+        try autoreleasepool {
+            let controller = ReaderSplitViewController(
+                sidebar: EmptyView(),
+                main: EmptyView(),
+                inspector: EmptyView(),
+                tools: EmptyView(),
+                sidebarVisible: sidebarVisible,
+                inspectorVisible: inspectorVisible,
+                annotationTool: .selection,
+                colorRevision: 0,
+                statusFilter: statusFilter,
+                hasAnnotations: hasAnnotations,
+                onSidebarChange: { sidebarVisible = $0 },
+                onInspectorChange: { inspectorVisible = $0 },
+                onChromeHeightChange: { _ in },
+                onStatusFilterChange: { statusFilter = $0 }
+            )
+            weakController = controller
+
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1_200, height: 700),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentViewController = controller
+            controller.viewDidAppear()
+
+            let toolbar = try #require(window.toolbar)
+            #expect(toolbar.items.map(\.itemIdentifier) == collapsedIDs)
+            #expect(controller.filterToolbarItem == nil)
+
+            let filters: [Annotation.Status?] = [nil, Annotation.Status.none, .completed, .rejected, .accepted]
+            let tools: [AnnotationTool] = [.selection, .highlight, .underline, .strikeout, .note, .insertText]
+
+            // Rapidly toggle inspector, sidebar, annotations presence, filter, and tool
+            // without waiting for collapse animations to settle.
+            for step in 0..<24 {
+                inspectorVisible = (step % 2 == 0)
+                sidebarVisible = (step % 3 != 0)
+                hasAnnotations = (step % 4 >= 2)
+                statusFilter = filters[step % filters.count]
+                let tool = tools[step % tools.count]
+
+                controller.updateState(
+                    sidebarVisible: sidebarVisible,
+                    inspectorVisible: inspectorVisible,
+                    annotationTool: tool,
+                    colorRevision: step,
+                    statusFilter: statusFilter,
+                    hasAnnotations: hasAnnotations
+                )
+
+                if !inspectorVisible {
+                    #expect(toolbar.items.map(\.itemIdentifier) == collapsedIDs)
+                    #expect(controller.filterToolbarItem == nil)
+                } else if !hasAnnotations {
+                    #expect(toolbar.items.map(\.itemIdentifier) == expandedNoAnnotationsIDs)
+                    #expect(controller.filterToolbarItem == nil)
+                } else {
+                    #expect(toolbar.items.map(\.itemIdentifier) == expandedWithAnnotationsIDs)
+                    #expect(controller.filterToolbarItem != nil)
+                    #expect(controller.filterToolbarItem?.isHidden == false)
+                }
+            }
+
+            // Trigger the toolbar toggle button rapidly mid-animation.
+            let inspectorButton = try #require(
+                toolbar.items.first { $0.itemIdentifier == NSToolbarItem.Identifier("annotview.inspector") }
+            )
+            let beforeClick = inspectorVisible
+            if let target = inspectorButton.target, let action = inspectorButton.action {
+                _ = target.perform(action)
+                #expect(inspectorVisible == !beforeClick)
+                controller.updateState(
+                    sidebarVisible: sidebarVisible,
+                    inspectorVisible: inspectorVisible,
+                    annotationTool: .selection,
+                    colorRevision: 100,
+                    statusFilter: statusFilter,
+                    hasAnnotations: true
+                )
+                _ = target.perform(action)
+                #expect(inspectorVisible == beforeClick)
+            }
+
+            window.contentViewController = nil
+            window.close()
+        }
+
+        let deinitDeadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deinitDeadline, weakController != nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(weakController == nil)
+    }
+
+    @Test @MainActor
+    func documentWindowControllerReleasesWindowWithoutRetainCycleOnClose() async throws {
+        weak var weakWindow: NSWindow?
+        weak var weakWindowController: AnnotDocumentWindowController?
+
+        autoreleasepool {
+            let doc = AnnotPDFDocument()
+            let controller = AnnotDocumentWindowController(document: doc)
+            weakWindowController = controller
+            weakWindow = controller.window
+            controller.window?.layoutIfNeeded()
+            controller.window?.close()
+            doc.close()
+        }
+
+        // Let any queued main-actor layout/observer tasks drain.
+        let deinitDeadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deinitDeadline,
+              weakWindowController != nil || weakWindow != nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(weakWindowController == nil)
+        #expect(weakWindow == nil)
     }
 }

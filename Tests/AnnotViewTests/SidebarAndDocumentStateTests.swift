@@ -40,6 +40,25 @@ struct SidebarAndDocumentStateTests {
     }
 
     @Test
+    func sidebarSnapshotRowDistanceTracksFlattenedOrderAcrossPages() {
+        let p0a = makeAnnotation(sourceID: "1 0", pageIndex: 0)
+        let p0Reply = makeAnnotation(sourceID: "2 0", inReplyTo: "1 0", pageIndex: 0)
+        let p2a = makeAnnotation(sourceID: "3 0", pageIndex: 2)
+        let p5a = makeAnnotation(sourceID: "4 0", pageIndex: 5)
+
+        let snapshot = SidebarSnapshot.build(
+            annotations: [p5a, p0a, p0Reply, p2a],
+            annotationsRevision: 1,
+            statusFilter: nil
+        )
+        #expect(snapshot.rowDistance(from: p0a.id, to: p0Reply.id) == 1)
+        #expect(snapshot.rowDistance(from: p0a.id, to: p2a.id) == 2)
+        #expect(snapshot.rowDistance(from: p0a.id, to: p5a.id) == 3)
+        #expect(snapshot.rowDistance(from: p5a.id, to: p0a.id) == 3)
+        #expect(snapshot.rowDistance(from: nil, to: p0a.id) == nil)
+    }
+
+    @Test
     func sidebarSnapshotExcludesRepliesFromCountsAndPreservesThreadingUnderFilters() {
         let completedRoot = makeAnnotation(sourceID: "1 0", pageIndex: 0, status: .completed, contents: "Fixed")
         let replyOnCompleted = makeAnnotation(sourceID: "2 0", inReplyTo: "1 0", pageIndex: 0, status: .none, contents: "Thanks")

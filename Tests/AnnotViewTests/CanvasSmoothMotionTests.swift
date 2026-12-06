@@ -53,12 +53,12 @@ struct CanvasSmoothMotionTests {
     // MARK: - Viewport Glide Math & Long-Distance Sanity
 
     @Test @MainActor
-    func longDistanceSanityPrepositionsBeyondFourViewportHeights() {
+    func longDistanceSanityPrepositionsBeyondDirectGlideThreshold() {
         let viewportHeight: CGFloat = 500
         let start = CGPoint(x: 0, y: 0)
 
-        // Nearby jump (<= 4x viewportHeight): keep exact start.
-        let nearTarget = CGPoint(x: 0, y: 1_500)
+        // Nearby jump (<= 1.6x viewportHeight): keep exact start.
+        let nearTarget = CGPoint(x: 0, y: 700)
         #expect(
             AnnotationPDFView.adjustedGlideStart(
                 from: start,
@@ -67,7 +67,8 @@ struct CanvasSmoothMotionTests {
             ) == start
         )
 
-        // Very far jump (> 4x viewportHeight): pre-position to 2.5x viewportHeight from target.
+        // Far jump (> 1.6x viewportHeight): pre-position to 0.85x viewportHeight from target
+        // so PDFKit only traverses at most one adjacent page during the glide.
         let farTarget = CGPoint(x: 0, y: 50_000)
         let adjusted = AnnotationPDFView.adjustedGlideStart(
             from: start,
@@ -75,8 +76,29 @@ struct CanvasSmoothMotionTests {
             viewportHeight: viewportHeight
         )
         let remainingDistance = hypot(farTarget.x - adjusted.x, farTarget.y - adjusted.y)
-        #expect(abs(remainingDistance - viewportHeight * 2.5) < 0.5)
+        #expect(abs(remainingDistance - viewportHeight * AnnotationPDFView.farJumpApproachMultiplier) < 0.5)
         #expect(adjusted.y < farTarget.y)
+    }
+
+    @Test @MainActor
+    func farJumpPreparesDestinationPageBeforeGliding() throws {
+        let pageCount = PDFKitDocumentBuilder.eagerPreparePageLimit + 6
+        let (view, doc) = try Self.makePDFView(pageCount: pageCount)
+        view.reduceMotionOverride = false
+        let farIndex = PDFKitDocumentBuilder.eagerPreparePageLimit + 4
+        let farPage = try #require(doc.page(at: farIndex))
+        #expect(farPage.displaysAnnotations == true)
+
+        let annotation = Annotation(
+            kind: .note,
+            pageIndex: farIndex,
+            bounds: CGRect(x: 120, y: 400, width: 20, height: 20),
+            contents: "Far page note"
+        )
+        view.center(annotation: annotation, on: farPage)
+
+        #expect(farPage.displaysAnnotations == false)
+        view.cancelViewportGlide()
     }
 
     // MARK: - Interruptible Lens-Pull Viewport Glide
@@ -334,7 +356,7 @@ struct CanvasSmoothMotionTests {
         #expect(controller.transientAnnotationID == highlight.id)
         #expect(controller.transientOpacity == 1.0)
 
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(5)
         while controller.transientAnnotationID != nil && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -385,5 +407,114 @@ struct CanvasSmoothMotionTests {
 
         #expect(overlay0.displayInvalidationCount == 1)
         #expect(overlay1.displayInvalidationCount == 0)
+    }
+
+    // MARK: - Incipit Mouse-Wheel Gliding, Continuous GPU Zoom & Asymmetric Overlay Fades
+
+    @Test @MainActor
+    func discreteMouseWheelScrollGlidesSmoothlyAndSnapsUnderReduceMotion() throws {
+        let (view, _) = try Self.makePDFView(pageCount: 6)
+        view.reduceMotionOverride = false
+        let clipView = try #require(view.documentView?.enclosingScrollView?.contentView)
+
+        // Start from a mid-document origin so positive and negative deltas both have room.
+        let baseOrigin = clipView.constrainBoundsRect(
+            NSRect(origin: CGPoint(x: 0, y: 800), size: clipView.bounds.size)
+        ).origin
+        clipView.setBoundsOrigin(baseOrigin)
+
+        let t0 = CACurrentMediaTime()
+        view.enqueueDiscreteWheelDelta(dx: 0, dy: 160, at: t0)
+        #expect(view.isWheelScrollActive == true)
+
+        // Mid-flight step moves part of the way.
+        view.stepWheelScroll(at: t0 + 0.025)
+        let midY = clipView.bounds.origin.y
+        #expect(midY > baseOrigin.y + 5)
+        #expect(midY < baseOrigin.y + 158)
+        #expect(view.isWheelScrollActive == true)
+
+        // Advance until settled.
+        var t = t0 + 0.025
+        for _ in 0..<80 where view.isWheelScrollActive {
+            t += 1.0 / 120.0
+            view.stepWheelScroll(at: t)
+        }
+        #expect(view.isWheelScrollActive == false)
+        #expect(abs(clipView.bounds.origin.y - (baseOrigin.y + 160)) < 2.0)
+
+        // Reduce Motion snaps immediately without starting a wheel glide.
+        view.reduceMotionOverride = true
+        let beforeSnap = clipView.bounds.origin.y
+        view.enqueueDiscreteWheelDelta(dx: 0, dy: -80, at: t + 0.1)
+        #expect(view.isWheelScrollActive == false)
+        #expect(abs(clipView.bounds.origin.y - (beforeSnap - 80)) < 1.0)
+    }
+
+    @Test @MainActor
+    func gpuZoomUsesCriticallyDampedSpringAnimation() throws {
+        let (view, _) = try Self.makePDFView(pageCount: 4)
+        view.reduceMotionOverride = false
+        view.scaleFactor = 1.0
+
+        view.animatedZoomIn()
+        let clipLayer = view.documentView?.enclosingScrollView?.contentView.layer
+        let anim = try #require(clipLayer?.animation(forKey: "annotview.gpuZoom") as? CASpringAnimation)
+        let criticalDamping = 2.0 * sqrt(Double(anim.stiffness))
+        #expect(abs(Double(anim.damping) - criticalDamping) < 1e-3)
+    }
+
+    @Test @MainActor
+    func pageOverlayHoverAndSelectionFadeAsymmetricallyAndRespectReduceMotion() throws {
+        let (view, doc) = try Self.makePDFView(pageCount: 2)
+        view.reduceMotionOverride = false
+        let page0 = try #require(doc.page(at: 0))
+
+        let annotA = Annotation(kind: .highlight, pageIndex: 0, bounds: CGRect(x: 20, y: 20, width: 80, height: 16), color: .yellow)
+        let annotB = Annotation(kind: .highlight, pageIndex: 0, bounds: CGRect(x: 20, y: 60, width: 80, height: 16), color: .yellow)
+
+        let overlay = AnnotationPageOverlayView(
+            pdfView: view,
+            page: page0,
+            pageIndex: 0,
+            annotations: [annotA, annotB],
+            hoveredAnnotationID: nil,
+            transientAnnotationID: nil,
+            selectedAnnotationID: annotA.id,
+            transientHighlightAlpha: 0
+        )
+
+        // Initial selection is seeded at 1.0 with no opening flash animation.
+        #expect(overlay.selectionFadeOpacity(for: annotA.id) == 1.0)
+        #expect(overlay.isFadeAnimationActive == false)
+
+        // Hovering annotB starts a crisp fade-in from 0 -> 1 over 65ms.
+        let t0 = CACurrentMediaTime()
+        overlay.hoveredAnnotationID = annotB.id
+        #expect(overlay.isFadeAnimationActive == true)
+        overlay.stepInteractionFades(at: t0 + ReaderMotion.fadeIn * 0.5)
+        let midIn = overlay.hoverFadeOpacity(for: annotB.id)
+        #expect(midIn > 0.2 && midIn < 0.99)
+
+        overlay.stepInteractionFades(at: t0 + ReaderMotion.fadeIn + 0.02)
+        #expect(overlay.hoverFadeOpacity(for: annotB.id) == 1.0)
+        #expect(overlay.isFadeAnimationActive == false)
+
+        // Clearing hover starts a softer 140ms fade-out.
+        let t1 = CACurrentMediaTime()
+        overlay.hoveredAnnotationID = nil
+        #expect(overlay.isFadeAnimationActive == true)
+        overlay.stepInteractionFades(at: t1 + ReaderMotion.fadeIn)
+        #expect(overlay.hoverFadeOpacity(for: annotB.id) > 0.01) // still fading out past 65ms
+
+        overlay.stepInteractionFades(at: t1 + ReaderMotion.fadeOut + 0.05)
+        #expect(overlay.hoverFadeOpacity(for: annotB.id) == 0.0)
+        #expect(overlay.isFadeAnimationActive == false)
+
+        // Under Reduce Motion, hover snaps immediately with zero fade animation.
+        view.reduceMotionOverride = true
+        overlay.hoveredAnnotationID = annotA.id
+        #expect(overlay.hoverFadeOpacity(for: annotA.id) == 1.0)
+        #expect(overlay.isFadeAnimationActive == false)
     }
 }

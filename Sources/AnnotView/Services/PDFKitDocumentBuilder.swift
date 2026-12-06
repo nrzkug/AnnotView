@@ -1,117 +1,75 @@
 import Foundation
 import PDFKit
 
+struct LoadedPDFDocument: @unchecked Sendable {
+    let document: PDFDocument
+    let outlineItems: [DocumentOutlineItem]
+}
+
+@MainActor
+protocol PDFDocumentBuilding {
+    func build(from data: Data) -> LoadedPDFDocument?
+    func build(from url: URL) -> LoadedPDFDocument?
+    func load(from data: Data) async -> LoadedPDFDocument?
+    func load(from url: URL) async -> LoadedPDFDocument?
+}
+
+extension PDFDocumentBuilding {
+    func build(from url: URL) -> LoadedPDFDocument? { (try? Data(contentsOf: url)).flatMap { build(from: $0) } }
+    func load(from data: Data) async -> LoadedPDFDocument? { build(from: data) }
+    func load(from url: URL) async -> LoadedPDFDocument? { build(from: url) }
+}
+
 @MainActor
 struct PDFKitDocumentBuilder: PDFDocumentBuilding {
-    func build(from data: Data) -> LoadedPDFDocument? {
-        Self.buildDocument(from: data)
-    }
-
-    func build(from url: URL) -> LoadedPDFDocument? {
-        Self.buildDocument(from: url)
-    }
-
-    func load(from data: Data) async -> LoadedPDFDocument? {
-        await Task.detached(priority: .userInitiated) {
-            Self.buildDocument(from: data)
-        }.value
-    }
-
-    func load(from url: URL) async -> LoadedPDFDocument? {
-        await Task.detached(priority: .userInitiated) {
-            Self.buildDocument(from: url)
-        }.value
-    }
-
-    nonisolated private static func buildDocument(from data: Data) -> LoadedPDFDocument? {
-        guard let document = PDFDocument(data: data) else { return nil }
-        prepareDocument(document)
-        return LoadedPDFDocument(
-            document: document,
-            outlineItems: makeOutlineItems(document: document)
-        )
-    }
-
-    nonisolated private static func buildDocument(from url: URL) -> LoadedPDFDocument? {
-        guard let document = PDFDocument(url: url) else { return nil }
-        prepareDocument(document)
-        return LoadedPDFDocument(
-            document: document,
-            outlineItems: makeOutlineItems(document: document)
-        )
-    }
-
-    /// Number of initial pages prepared eagerly before returning the document.
-    /// Remaining pages are prepared on demand when PDFKit requests their overlay view.
     nonisolated static let eagerPreparePageLimit = 12
 
-    nonisolated private static func prepareDocument(_ document: PDFDocument) {
-        let limit = min(document.pageCount, eagerPreparePageLimit)
-        for pageIndex in 0..<limit {
-            guard let page = document.page(at: pageIndex) else { continue }
-            preparePage(page)
+    func build(from data: Data) -> LoadedPDFDocument? { Self.finish(PDFDocument(data: data)) }
+    func build(from url: URL) -> LoadedPDFDocument? { Self.finish(PDFDocument(url: url)) }
+    func load(from data: Data) async -> LoadedPDFDocument? { await Task.detached(priority: .userInitiated) { Self.finish(PDFDocument(data: data)) }.value }
+    func load(from url: URL) async -> LoadedPDFDocument? { await Task.detached(priority: .userInitiated) { Self.finish(PDFDocument(url: url)) }.value }
+
+    nonisolated private static func finish(_ document: PDFDocument?) -> LoadedPDFDocument? {
+        guard let document else { return nil }
+        for i in 0..<min(document.pageCount, eagerPreparePageLimit) {
+            if let page = document.page(at: i) { preparePage(page) }
         }
+        return LoadedPDFDocument(document: document, outlineItems: document.outlineRoot.map { makeChildren($0, in: document) } ?? [])
     }
 
-    /// Strips non-link annotations in memory and disables PDFKit's native annotation
-    /// drawing for `page` (preserving native Link annotations). Safe to call repeatedly;
-    /// returns immediately once `page.displaysAnnotations` is already `false`.
     nonisolated static func preparePage(_ page: PDFPage) {
         guard page.displaysAnnotations else { return }
         if pageMayHaveAnnotations(page) {
-            let nonLinks = page.annotations.filter { $0.type != "Link" }
-            for annotation in nonLinks {
-                page.removeAnnotation(annotation)
-            }
+            for a in page.annotations where a.type != "Link" { page.removeAnnotation(a) }
         }
         page.displaysAnnotations = false
     }
 
     nonisolated private static func pageMayHaveAnnotations(_ page: PDFPage) -> Bool {
-        guard let pageDict = page.pageRef?.dictionary else {
-            return true
-        }
-        var annotsObject: CGPDFObjectRef?
-        guard CGPDFDictionaryGetObject(pageDict, "Annots", &annotsObject) else {
-            return false
-        }
-        var annotsArray: CGPDFArrayRef?
-        if CGPDFDictionaryGetArray(pageDict, "Annots", &annotsArray),
-           let annotsArray,
-           CGPDFArrayGetCount(annotsArray) == 0 {
-            return false
-        }
+        guard let pageDict = page.pageRef?.dictionary else { return true }
+        var obj: CGPDFObjectRef?
+        guard CGPDFDictionaryGetObject(pageDict, "Annots", &obj) else { return false }
+        var arr: CGPDFArrayRef?
+        if CGPDFDictionaryGetArray(pageDict, "Annots", &arr), let arr, CGPDFArrayGetCount(arr) == 0 { return false }
         return true
     }
 
-    nonisolated private static func makeOutlineItems(document: PDFDocument) -> [DocumentOutlineItem] {
-        guard let root = document.outlineRoot else { return [] }
-        return (0..<root.numberOfChildren).compactMap { index in
-            root.child(at: index).map { makeOutlineItem($0, document: document) }
+    nonisolated private static func makeChildren(_ outline: PDFOutline, in doc: PDFDocument) -> [DocumentOutlineItem] {
+        (0..<outline.numberOfChildren).compactMap { i -> DocumentOutlineItem? in
+            guard let child = outline.child(at: i) else { return nil }
+            let trimmed = child.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return DocumentOutlineItem(
+                title: (trimmed?.isEmpty == false ? trimmed : nil) ?? "Untitled",
+                pageIndex: child.destination?.page.flatMap(doc.validPageIndex(for:)),
+                children: makeChildren(child, in: doc)
+            )
         }
-    }
-
-    nonisolated private static func makeOutlineItem(
-        _ outline: PDFOutline,
-        document: PDFDocument
-    ) -> DocumentOutlineItem {
-        let children = (0..<outline.numberOfChildren).compactMap { index in
-            outline.child(at: index).map { makeOutlineItem($0, document: document) }
-        }
-        let pageIndex = outline.destination?.page.flatMap(document.validPageIndex(for:))
-        let title = outline.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return DocumentOutlineItem(
-            title: title.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled",
-            pageIndex: pageIndex,
-            children: children
-        )
     }
 }
 
 extension PDFDocument {
     nonisolated func validPageIndex(for page: PDFPage) -> Int? {
-        let index = self.index(for: page)
-        guard index != NSNotFound, index >= 0, index < pageCount else { return nil }
-        return index
+        let idx = index(for: page)
+        return (idx != NSNotFound && idx >= 0 && idx < pageCount) ? idx : nil
     }
 }

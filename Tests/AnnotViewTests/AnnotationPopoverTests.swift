@@ -692,4 +692,57 @@ struct AnnotationPopoverTests {
         try await Task.sleep(for: .milliseconds(100))
         return popover.contentSize.height
     }
+
+    @Test
+    func detachedHostViewNeverCrashesOnShowRepositionOrCrossfade() async throws {
+        let pdfView = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 800))
+        let document = makeSinglePagePDF()
+        let page = try #require(document.page(at: 0))
+        pdfView.document = document
+
+        let first = Annotation(
+            kind: .highlight,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 500, width: 140, height: 20),
+            contents: "Detached host note 1",
+            author: "Reviewer"
+        )
+        let second = Annotation(
+            kind: .highlight,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 360, width: 140, height: 20),
+            contents: "Detached host note 2",
+            author: "Reviewer"
+        )
+        pdfView.overlayAnnotations = [0: [first, second]]
+
+        let coordinator = AnnotationPopoverCoordinator(hostView: pdfView)
+        defer { coordinator.reset() }
+
+        // Showing when hostView has no window must be a safe no-op (never NSInvalidArgumentException).
+        coordinator.handle(first, on: page, request: .documentClick)
+        #expect(coordinator.presentedAnnotationID == nil)
+
+        // Attach to a window, show popover, then detach mid-flight and trigger reposition & crossfade.
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = pdfView
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        coordinator.handle(first, on: page, request: .documentClick)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(coordinator.presentedAnnotationID == first.id)
+
+        // Detach hostView from window while popover is still active.
+        window.contentView = nil
+        coordinator.reposition()
+        coordinator.handle(second, on: page, request: .documentClick)
+        #expect(coordinator.presentedAnnotationID == nil)
+    }
 }

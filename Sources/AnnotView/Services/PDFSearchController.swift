@@ -1,24 +1,16 @@
-import Observation
 import AppKit
-import PDFKit
+import Observation
 import os
+import PDFKit
 
-/// Owns one document's search query, result cursor, and navigation requests.
-/// Document loading can reset this state without coupling its other concerns
-/// to PDFKit's search-result bookkeeping.
+/// Owns one document's search query, result cursor, and throttled async find-in-document stream.
 @MainActor
 @Observable
 final class PDFSearchController {
     static let inactiveMatchColor = NSColor.systemYellow.withAlphaComponent(0.35)
     static let activeMatchColor = NSColor.systemOrange.withAlphaComponent(0.65)
 
-    var query = "" {
-        didSet {
-            if oldValue != query {
-                hasCompletedSearch = false
-            }
-        }
-    }
+    var query = "" { didSet { if oldValue != query { hasCompletedSearch = false } } }
     private(set) var results: [PDFSelection] = []
     private(set) var currentResultIndex: Int?
     private(set) var navigationID = 0
@@ -38,171 +30,94 @@ final class PDFSearchController {
     @ObservationIgnored private static let flushInterval: Duration = .milliseconds(80)
 
     var resultSummary: String {
-        if let currentResultIndex {
-            return "\(currentResultIndex + 1) of \(results.count)"
-        }
-        if results.isEmpty {
-            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (hasCompletedSearch && !isSearching && !trimmed.isEmpty) ? "No results" : ""
-        }
-        return "0 of \(results.count)"
+        if let idx = currentResultIndex { return "\(idx + 1) of \(results.count)" }
+        if !results.isEmpty { return "0 of \(results.count)" }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (hasCompletedSearch && !isSearching && !trimmed.isEmpty) ? "No results" : ""
     }
 
     func perform(in document: PDFDocument?) -> Int? {
-        cancelActiveSearch()
-        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let document, !normalizedQuery.isEmpty else {
-            reset()
-            return nil
-        }
-
-        let found = document.findString(normalizedQuery, withOptions: .caseInsensitive)
+        detachActiveSearch(cancelFind: true)
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let document, !q.isEmpty else { reset(); return nil }
+        let found = document.findString(q, withOptions: .caseInsensitive)
         found.forEach { $0.color = Self.inactiveMatchColor }
         results = found
         currentResultIndex = found.isEmpty ? nil : 0
-        isSearching = false
-        hasCompletedSearch = true
-        resultsRevision += 1
+        isSearching = false; hasCompletedSearch = true; resultsRevision += 1
         return focusCurrentResult(in: document)
     }
 
-    func performAsync(
-        in document: PDFDocument?,
-        onFirstMatchPage: @escaping @MainActor (Int) -> Void = { _ in }
-    ) {
-        cancelActiveSearch()
-        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let document, !normalizedQuery.isEmpty else {
-            reset()
-            return
-        }
-
+    func performAsync(in document: PDFDocument?, onFirstMatchPage: @escaping @MainActor (Int) -> Void = { _ in }) {
+        detachActiveSearch(cancelFind: true)
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let document, !q.isEmpty else { reset(); return }
         searchToken += 1
-        let token = searchToken
-        results = []
-        currentResultIndex = nil
-        isSearching = true
-        hasCompletedSearch = false
-        lastFlushInstant = nil
-        resultsRevision += 1
+        results = []; currentResultIndex = nil; isSearching = true; hasCompletedSearch = false
+        lastFlushInstant = nil; resultsRevision += 1
         self.onFirstMatchPage = onFirstMatchPage
-
-        let proxy = SearchDelegateProxy(token: token, controller: self)
-        activeDocument = document
-        activeProxy = proxy
+        let proxy = SearchDelegateProxy(token: searchToken, controller: self)
+        activeDocument = document; activeProxy = proxy
         document.delegate = proxy
-        document.beginFindString(normalizedQuery, withOptions: .caseInsensitive)
+        document.beginFindString(q, withOptions: .caseInsensitive)
     }
 
-    func selectNext(in document: PDFDocument?) -> Int? {
-        guard let document, !results.isEmpty else { return nil }
-        currentResultIndex = ((currentResultIndex ?? -1) + 1) % results.count
-        return focusCurrentResult(in: document)
-    }
+    func selectNext(in document: PDFDocument?) -> Int? { stepResult(by: 1, in: document) }
+    func selectPrevious(in document: PDFDocument?) -> Int? { stepResult(by: -1, in: document) }
 
-    func selectPrevious(in document: PDFDocument?) -> Int? {
+    private func stepResult(by delta: Int, in document: PDFDocument?) -> Int? {
         guard let document, !results.isEmpty else { return nil }
-        currentResultIndex = ((currentResultIndex ?? 0) - 1 + results.count) % results.count
+        let base = currentResultIndex ?? (delta > 0 ? -1 : 0)
+        currentResultIndex = (base + delta + results.count) % results.count
         return focusCurrentResult(in: document)
     }
 
     func reset() {
-        cancelActiveSearch()
-        results = []
-        currentResultIndex = nil
-        isSearching = false
-        hasCompletedSearch = false
-        resultsRevision += 1
-        navigationID += 1
+        detachActiveSearch(cancelFind: true)
+        results = []; currentResultIndex = nil; isSearching = false; hasCompletedSearch = false
+        resultsRevision += 1; navigationID += 1
     }
 
-    private func cancelActiveSearch() {
-        searchToken += 1
-        pendingFlushTask?.cancel()
-        pendingFlushTask = nil
-        lastFlushInstant = nil
-        if let activeDocument {
-            if activeDocument.isFinding {
-                activeDocument.cancelFindString()
-            }
-            if activeDocument.delegate === activeProxy {
-                activeDocument.delegate = nil
-            }
+    private func detachActiveSearch(cancelFind: Bool) {
+        if cancelFind { searchToken += 1 }
+        pendingFlushTask?.cancel(); pendingFlushTask = nil
+        if cancelFind { lastFlushInstant = nil; pendingMatches.removeAll() }
+        if let doc = activeDocument {
+            if cancelFind && doc.isFinding { doc.cancelFindString() }
+            if doc.delegate === activeProxy { doc.delegate = nil }
         }
         activeProxy?.invalidate()
-        activeDocument = nil
-        activeProxy = nil
-        pendingMatches.removeAll()
-        onFirstMatchPage = nil
+        activeDocument = nil; activeProxy = nil; onFirstMatchPage = nil
     }
 
     fileprivate func handleMatches(_ selections: [PDFSelection], token: Int) {
         guard token == searchToken, let activeDocument, !selections.isEmpty else { return }
-        for selection in selections {
-            selection.color = Self.inactiveMatchColor
-        }
-
-        var startIndex = 0
+        selections.forEach { $0.color = Self.inactiveMatchColor }
+        var start = 0
         if results.isEmpty && pendingMatches.isEmpty {
-            let first = selections[0]
-            results = [first]
-            currentResultIndex = 0
-            lastFlushInstant = .now
-            resultsRevision += 1
-            if let pageIndex = focusCurrentResult(in: activeDocument),
-               let onFirstMatchPage {
-                onFirstMatchPage(pageIndex)
-            }
-            startIndex = 1
+            results = [selections[0]]
+            currentResultIndex = 0; lastFlushInstant = .now; resultsRevision += 1
+            if let page = focusCurrentResult(in: activeDocument) { onFirstMatchPage?(page) }
+            start = 1
         }
-
-        if startIndex < selections.count {
-            pendingMatches.append(contentsOf: selections[startIndex...])
-            scheduleOrFlushPendingMatches(token: token)
-        }
-    }
-
-    fileprivate func handleMatch(_ selection: PDFSelection, token: Int) {
-        guard token == searchToken, let activeDocument else { return }
-        selection.color = Self.inactiveMatchColor
-
-        if results.isEmpty && pendingMatches.isEmpty {
-            results = [selection]
-            currentResultIndex = 0
-            lastFlushInstant = .now
-            resultsRevision += 1
-            if let pageIndex = focusCurrentResult(in: activeDocument),
-               let onFirstMatchPage {
-                onFirstMatchPage(pageIndex)
-            }
-        } else {
-            pendingMatches.append(selection)
+        if start < selections.count {
+            pendingMatches.append(contentsOf: selections[start...])
             scheduleOrFlushPendingMatches(token: token)
         }
     }
 
     fileprivate func handleSearchEnd(token: Int) {
         guard token == searchToken else { return }
-        pendingFlushTask?.cancel()
-        pendingFlushTask = nil
+        pendingFlushTask?.cancel(); pendingFlushTask = nil
         flushPendingMatches()
-        isSearching = false
-        hasCompletedSearch = true
-        if let activeDocument, activeDocument.delegate === activeProxy {
-            activeDocument.delegate = nil
-        }
-        activeProxy?.invalidate()
-        activeDocument = nil
-        activeProxy = nil
-        onFirstMatchPage = nil
+        isSearching = false; hasCompletedSearch = true
+        detachActiveSearch(cancelFind: false)
     }
 
     private func scheduleOrFlushPendingMatches(token: Int) {
-        let now = ContinuousClock.now
-        let elapsedEnough = lastFlushInstant.map { now - $0 >= Self.flushInterval } ?? true
+        let elapsedEnough = lastFlushInstant.map { ContinuousClock.now - $0 >= Self.flushInterval } ?? true
         if pendingMatches.count >= Self.flushBatchThreshold && elapsedEnough {
-            pendingFlushTask?.cancel()
-            pendingFlushTask = nil
+            pendingFlushTask?.cancel(); pendingFlushTask = nil
             flushPendingMatches()
             return
         }
@@ -219,100 +134,64 @@ final class PDFSearchController {
         guard !pendingMatches.isEmpty else { return }
         results.append(contentsOf: pendingMatches)
         pendingMatches.removeAll(keepingCapacity: true)
-        lastFlushInstant = .now
-        resultsRevision += 1
+        lastFlushInstant = .now; resultsRevision += 1
     }
 
     private func focusCurrentResult(in document: PDFDocument) -> Int? {
-        guard let currentResultIndex, results.indices.contains(currentResultIndex) else {
-            return nil
-        }
+        guard let idx = currentResultIndex, results.indices.contains(idx) else { return nil }
         navigationID += 1
-        return results[currentResultIndex].pages.first.flatMap(document.validPageIndex(for:))
+        return results[idx].pages.first.flatMap(document.validPageIndex(for:))
     }
-}
-
-private struct UncheckedSelectionBox: @unchecked Sendable {
-    let selection: PDFSelection
 }
 
 private final class SearchDelegateProxy: NSObject, PDFDocumentDelegate, @unchecked Sendable {
-    private struct BufferState {
-        var pending: [UncheckedSelectionBox] = []
-        var drainScheduled = false
-        var invalidated = false
-    }
-
+    private struct Box: @unchecked Sendable { let s: PDFSelection }
+    private struct State { var pending: [Box] = []; var drainScheduled = false; var invalidated = false }
     let token: Int
     weak var controller: PDFSearchController?
-    private let buffer = OSAllocatedUnfairLock(initialState: BufferState())
+    private let buffer = OSAllocatedUnfairLock(initialState: State())
 
     init(token: Int, controller: PDFSearchController) {
-        self.token = token
-        self.controller = controller
+        self.token = token; self.controller = controller
     }
 
     func invalidate() {
-        buffer.withLock { state in
-            state.invalidated = true
-            state.pending.removeAll()
-            state.drainScheduled = false
-        }
+        buffer.withLock { $0.invalidated = true; $0.pending.removeAll(); $0.drainScheduled = false }
     }
 
     func didMatchString(_ instance: PDFSelection) {
-        let box = UncheckedSelectionBox(selection: instance)
-        let token = self.token
+        let box = Box(s: instance)
         if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                controller?.handleMatch(box.selection, token: token)
-            }
+            MainActor.assumeIsolated { controller?.handleMatches([box.s], token: token) }
             return
         }
-
-        let shouldScheduleDrain = buffer.withLock { state -> Bool in
-            guard !state.invalidated else { return false }
-            state.pending.append(box)
-            if state.drainScheduled {
-                return false
-            }
-            state.drainScheduled = true
+        let schedule = buffer.withLock { s -> Bool in
+            guard !s.invalidated else { return false }
+            s.pending.append(box)
+            guard !s.drainScheduled else { return false }
+            s.drainScheduled = true
             return true
         }
-
-        if shouldScheduleDrain {
-            Task { @MainActor [weak self] in
-                self?.drainBufferedMatchesOnMainActor()
-            }
-        }
+        if schedule { Task { @MainActor [weak self] in self?.drainOnMainActor() } }
     }
 
     @objc func documentDidEndDocumentFind(_ notification: Notification) {
-        let token = self.token
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                drainBufferedMatchesOnMainActor()
-                controller?.handleSearchEnd(token: token)
-            }
-        } else {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.drainBufferedMatchesOnMainActor()
-                self.controller?.handleSearchEnd(token: token)
-            }
+        let finish: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.drainOnMainActor()
+            self.controller?.handleSearchEnd(token: self.token)
         }
+        if Thread.isMainThread { MainActor.assumeIsolated(finish) } else { Task { @MainActor in finish() } }
     }
 
     @MainActor
-    private func drainBufferedMatchesOnMainActor() {
-        let batch = buffer.withLock { state -> [UncheckedSelectionBox] in
-            state.drainScheduled = false
-            guard !state.invalidated, !state.pending.isEmpty else { return [] }
-            let drained = state.pending
-            state.pending.removeAll(keepingCapacity: true)
-            return drained
+    private func drainOnMainActor() {
+        let batch = buffer.withLock { s -> [Box] in
+            s.drainScheduled = false
+            guard !s.invalidated, !s.pending.isEmpty else { return [] }
+            let out = s.pending; s.pending.removeAll(keepingCapacity: true)
+            return out
         }
-        guard !batch.isEmpty else { return }
-        controller?.handleMatches(batch.map(\.selection), token: token)
+        if !batch.isEmpty { controller?.handleMatches(batch.map(\.s), token: token) }
     }
 }

@@ -3,39 +3,17 @@ import SwiftUI
 
 struct PDFKitPageView: NSViewRepresentable {
     let document: PDFDocument
-    let topContentInset: CGFloat
-    let annotationsByPage: [Int: [Annotation]]
-    var annotationsRevision: Int? = nil
-    let focusedAnnotation: Annotation?
-    let annotationNavigationID: Int
-    let annotationPresentationRequest: AnnotationPresentationRequest
-    let selectedAnnotationID: UUID?
-    let onSelectAnnotationRequest: @MainActor (UUID) -> Void
-    let onDeselectAnnotationRequest: @MainActor () -> Void
-    let searchResults: [PDFSelection]
-    let searchResultsRevision: Int
-    let currentSearchResultIndex: Int?
-    let searchNavigationID: Int
-    let zoomAction: PDFDocumentManager.ZoomAction
-    let zoomRequestID: Int
-    let annotationTool: AnnotationTool
-    let onCreateMarkupRequest: @MainActor (Annotation.Kind, PDFMarkupSelection) -> Void
-    let onCreateNoteRequest: @MainActor (PDFPagePoint) -> Void
-    let onCreateInsertTextRequest: @MainActor (PDFPagePoint) -> Void
-    let onUpdateAnnotation: @MainActor (Annotation, String) async -> Bool
-    let onUpdateStatus: @MainActor (Annotation, Annotation.Status) async -> Bool
-    let onMoveAnnotationRequest: @MainActor (Annotation, CGRect) -> Void
-    let onDeleteAnnotation: @MainActor (Annotation) async -> Bool
-    @Binding var selectedPageIndex: Int
-    var pageNavigationID: Int = 0
+    let documentManager: PDFDocumentManager
+    let chromeState: ReaderChromeState
+    let searchController: PDFSearchController
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(selectedPageIndex: $selectedPageIndex)
+        Coordinator(documentManager: documentManager)
     }
 
     func makeNSView(context: Context) -> AnnotationPDFView {
         let view = AnnotationPDFView()
-        view.topContentInset = topContentInset
+        view.topContentInset = chromeState.titleBarHeight
         view.autoScales = false
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
@@ -44,85 +22,39 @@ struct PDFKitPageView: NSViewRepresentable {
         view.backgroundColor = .underPageBackgroundColor
         view.delegate = context.coordinator
         view.pageOverlayViewProvider = view
-        view.selectedAnnotationID = selectedAnnotationID
-        view.onSelectAnnotationRequest = onSelectAnnotationRequest
-        view.onDeselectAnnotationRequest = onDeselectAnnotationRequest
-        configureAnnotationInteraction(on: view)
+        configureCallbacks(on: view)
         context.coordinator.observe(view)
         return view
     }
 
     func updateNSView(_ view: AnnotationPDFView, context: Context) {
-        let insetChanged = view.topContentInset != topContentInset
-        let documentChanged = view.document !== document
-        view.topContentInset = topContentInset
-        if documentChanged {
+        let dm = documentManager, sc = searchController
+        let insetChanged = view.topContentInset != chromeState.titleBarHeight
+        let docChanged = view.document !== document
+        view.topContentInset = chromeState.titleBarHeight
+
+        if docChanged {
             view.resetAnnotationInteraction()
             view.lastHighlightedSearchIndex = nil
             view.lastColoredSearchResultCount = 0
             view.lastAnnotationsRevision = nil
             view.document = document
             view.autoScales = false
-            let fittedScale = view.scaleFactorForSizeToFit
-            if fittedScale.isFinite, fittedScale > 0 {
-                view.scaleFactor = fittedScale
-            }
+            let fit = view.scaleFactorForSizeToFit
+            if fit.isFinite, fit > 0 { view.scaleFactor = fit }
         }
-        view.updateOverlayAnnotations(annotationsByPage, revision: annotationsRevision)
+        view.updateOverlayAnnotations(dm.annotationsByPage, revision: dm.annotationsRevision)
         view.observeDocumentScrolling()
-        if insetChanged || documentChanged {
-            view.applyReaderContentInsets()
-        }
-        let searchResultsChanged = view.lastSearchResultsRevision != searchResultsRevision
-        let searchNavigationChanged = view.lastSearchNavigationID != searchNavigationID
-        if searchResultsChanged || searchNavigationChanged {
-            let previousIndex = view.lastHighlightedSearchIndex
-            if searchResultsChanged {
-                view.lastSearchResultsRevision = searchResultsRevision
-                let startIndex = searchResults.count < view.lastColoredSearchResultCount
-                    ? 0
-                    : view.lastColoredSearchResultCount
-                if startIndex < searchResults.count {
-                    for index in startIndex..<searchResults.count {
-                        searchResults[index].color = PDFSearchController.inactiveMatchColor
-                    }
-                }
-                view.lastColoredSearchResultCount = searchResults.count
-            }
-            if let previousIndex,
-               previousIndex != currentSearchResultIndex,
-               searchResults.indices.contains(previousIndex) {
-                searchResults[previousIndex].color = PDFSearchController.inactiveMatchColor
-            }
-            if let currentSearchResultIndex,
-               searchResults.indices.contains(currentSearchResultIndex) {
-                searchResults[currentSearchResultIndex].color = PDFSearchController.activeMatchColor
-            }
-            view.lastHighlightedSearchIndex = currentSearchResultIndex
-            if searchResultsChanged || previousIndex != currentSearchResultIndex {
-                view.highlightedSelections = searchResults.isEmpty ? nil : searchResults
-            }
-        }
-        view.selectedAnnotationID = selectedAnnotationID
-        view.onSelectAnnotationRequest = onSelectAnnotationRequest
-        view.onDeselectAnnotationRequest = onDeselectAnnotationRequest
-        configureAnnotationInteraction(on: view)
+        if insetChanged || docChanged { view.applyReaderContentInsets() }
 
-        var handledSearchNavigation = false
-        if searchNavigationChanged {
-            view.lastSearchNavigationID = searchNavigationID
-            if let currentSearchResultIndex,
-               searchResults.indices.contains(currentSearchResultIndex) {
-                handledSearchNavigation = true
-                view.focus(searchSelection: searchResults[currentSearchResultIndex])
-            } else if searchResults.isEmpty {
-                view.clearSelection()
-            }
-        }
+        let handledSearch = syncSearch(on: view, sc: sc)
+        view.selectedAnnotationID = dm.selectedAnnotationID
+        view.annotationTool = chromeState.annotationTool
+        configureCallbacks(on: view)
 
-        if view.lastZoomRequestID != zoomRequestID {
-            view.lastZoomRequestID = zoomRequestID
-            switch zoomAction {
+        if view.lastZoomRequestID != dm.zoomRequestID {
+            view.lastZoomRequestID = dm.zoomRequestID
+            switch dm.zoomAction {
             case .inwards: view.animatedZoomIn()
             case .outwards: view.animatedZoomOut()
             case .actualSize: view.animatedZoomActualSize()
@@ -130,44 +62,29 @@ struct PDFKitPageView: NSViewRepresentable {
             }
         }
 
-        var handledAnnotationNavigation = false
-        if let focusedAnnotation,
-           view.lastAnnotationNavigationID != annotationNavigationID,
-           let targetPage = document.page(at: focusedAnnotation.pageIndex) {
-            handledAnnotationNavigation = true
-            view.lastAnnotationNavigationID = annotationNavigationID
-            context.coordinator.beginProgrammaticPageNavigation(to: focusedAnnotation.pageIndex)
-            view.center(annotation: focusedAnnotation, on: targetPage) {
-                view.flashTextRange(for: focusedAnnotation)
-                view.handleAnnotationPresentation(
-                    focusedAnnotation,
-                    on: targetPage,
-                    request: annotationPresentationRequest
-                )
+        var handledAnnotation = false
+        if let focused = dm.focusedAnnotation, view.lastAnnotationNavigationID != dm.annotationNavigationID,
+           let page = document.page(at: focused.pageIndex) {
+            handledAnnotation = true
+            view.lastAnnotationNavigationID = dm.annotationNavigationID
+            let req = dm.annotationPresentationRequest
+            context.coordinator.beginProgrammaticNavigation(to: focused.pageIndex)
+            view.center(annotation: focused, on: page) {
+                view.flashTextRange(for: focused)
+                view.handleAnnotationPresentation(focused, on: page, request: req)
             }
         }
 
-        let explicitPageNavigation = view.lastPageNavigationID != pageNavigationID
-        if explicitPageNavigation {
-            view.lastPageNavigationID = pageNavigationID
-        }
-
-        let userChangedSelectedPage = context.coordinator.lastObservedPageIndex != selectedPageIndex
-        let needsJump = documentChanged || explicitPageNavigation || userChangedSelectedPage
-        if !handledAnnotationNavigation,
-           !handledSearchNavigation,
-           needsJump,
-           let targetPage = document.page(at: selectedPageIndex) {
-            context.coordinator.beginProgrammaticPageNavigation(to: selectedPageIndex)
-            if documentChanged {
-                let topDestination = PDFDestination(
-                    page: targetPage,
-                    at: CGPoint(x: 0, y: targetPage.bounds(for: view.displayBox).maxY)
-                )
-                view.go(to: topDestination)
-                context.coordinator.finishProgrammaticPageNavigation()
+        let explicitPageNav = view.lastPageNavigationID != dm.pageNavigationID
+        if explicitPageNav { view.lastPageNavigationID = dm.pageNavigationID }
+        let needsJump = docChanged || explicitPageNav || context.coordinator.lastObservedPageIndex != dm.selectedPageIndex
+        if !handledAnnotation, !handledSearch, needsJump, let page = document.page(at: dm.selectedPageIndex) {
+            context.coordinator.beginProgrammaticNavigation(to: dm.selectedPageIndex)
+            if docChanged {
+                view.go(to: PDFDestination(page: page, at: CGPoint(x: 0, y: page.bounds(for: view.displayBox).maxY)))
+                context.coordinator.finishProgrammaticNavigation()
             } else {
-                view.glideToPageTop(targetPage)
+                view.glideToPageTop(page)
             }
         }
     }
@@ -178,85 +95,98 @@ struct PDFKitPageView: NSViewRepresentable {
         coordinator.stopObserving()
     }
 
-    private func configureAnnotationInteraction(on view: AnnotationPDFView) {
-        view.annotationTool = annotationTool
-        view.onCreateMarkupRequest = onCreateMarkupRequest
-        view.onCreateNoteRequest = onCreateNoteRequest
-        view.onCreateInsertTextRequest = onCreateInsertTextRequest
-        view.onUpdateAnnotation = onUpdateAnnotation
-        view.onUpdateStatus = onUpdateStatus
-        view.onMoveAnnotationRequest = onMoveAnnotationRequest
-        view.onDeleteAnnotation = onDeleteAnnotation
+    private func syncSearch(on view: AnnotationPDFView, sc: PDFSearchController) -> Bool {
+        let resultsChanged = view.lastSearchResultsRevision != sc.resultsRevision
+        let navChanged = view.lastSearchNavigationID != sc.navigationID
+        if resultsChanged || navChanged {
+            let prev = view.lastHighlightedSearchIndex
+            if resultsChanged {
+                view.lastSearchResultsRevision = sc.resultsRevision
+                let start = sc.results.count < view.lastColoredSearchResultCount ? 0 : view.lastColoredSearchResultCount
+                for i in start..<sc.results.count { sc.results[i].color = PDFSearchController.inactiveMatchColor }
+                view.lastColoredSearchResultCount = sc.results.count
+            }
+            if let prev, prev != sc.currentResultIndex, sc.results.indices.contains(prev) {
+                sc.results[prev].color = PDFSearchController.inactiveMatchColor
+            }
+            if let cur = sc.currentResultIndex, sc.results.indices.contains(cur) {
+                sc.results[cur].color = PDFSearchController.activeMatchColor
+            }
+            view.lastHighlightedSearchIndex = sc.currentResultIndex
+            if resultsChanged || prev != sc.currentResultIndex {
+                view.highlightedSelections = sc.results.isEmpty ? nil : sc.results
+            }
+        }
+        guard navChanged else { return false }
+        view.lastSearchNavigationID = sc.navigationID
+        if let cur = sc.currentResultIndex, sc.results.indices.contains(cur) {
+            view.focus(searchSelection: sc.results[cur])
+            return true
+        }
+        if sc.results.isEmpty { view.clearSelection() }
+        return false
+    }
+
+    private func configureCallbacks(on view: AnnotationPDFView) {
+        let dm = documentManager
+        view.onSelectAnnotationRequest = { dm.selectAnnotation($0) }
+        view.onDeselectAnnotationRequest = { dm.deselectAnnotation() }
+        view.onCreateMarkupRequest = { kind, sel in Task { await dm.createMarkup(kind: kind, selection: sel) } }
+        view.onCreateNoteRequest = { loc in Task { if let a = await dm.createNote(at: loc) { dm.edit(annotation: a) } } }
+        view.onCreateInsertTextRequest = { loc in Task { if let a = await dm.createCaret(at: loc) { dm.edit(annotation: a) } } }
+        view.onUpdateAnnotation = { await dm.updateAnnotation($0, contents: $1) }
+        view.onUpdateStatus = { await dm.updateStatus(of: $0, to: $1) }
+        view.onMoveAnnotationRequest = { a, rect in Task { await dm.move(a, to: rect) } }
+        view.onDeleteAnnotation = { a in
+            guard await AnnotationDeleteConfirmation.confirm(count: 1, from: NSApp.keyWindow ?? NSApp.mainWindow) else { return false }
+            return await dm.deleteAnnotation(a)
+        }
     }
 
     @MainActor
     final class Coordinator: NSObject, PDFViewDelegate {
-        private var selectedPageIndex: Binding<Int>
+        private let documentManager: PDFDocumentManager
         private var observer: NSObjectProtocol?
         var lastObservedPageIndex: Int?
-        /// Tracks an in-flight programmatic jump (thumbnail/outline/annotation click)
-        /// so a stale `PDFView.currentPage` read or delayed `.PDFViewPageChanged`
-        /// notification right as the glide settles never bounces `selectedPageIndex`
-        /// back to the previous page.
-        private var pendingProgrammaticPageIndex: Int?
+        private var pendingPageIndex: Int?
         private var clearPendingTask: Task<Void, Never>?
 
-        init(selectedPageIndex: Binding<Int>) {
-            self.selectedPageIndex = selectedPageIndex
+        init(documentManager: PDFDocumentManager) { self.documentManager = documentManager }
+
+        private func clearPendingNavigation() {
+            clearPendingTask?.cancel(); clearPendingTask = nil; pendingPageIndex = nil
         }
 
-        func beginProgrammaticPageNavigation(to pageIndex: Int) {
-            clearPendingTask?.cancel()
-            clearPendingTask = nil
-            pendingProgrammaticPageIndex = pageIndex
+        func beginProgrammaticNavigation(to pageIndex: Int) {
+            clearPendingTask?.cancel(); clearPendingTask = nil
+            pendingPageIndex = pageIndex
             lastObservedPageIndex = pageIndex
         }
 
-        func finishProgrammaticPageNavigation() {
+        func finishProgrammaticNavigation() {
             clearPendingTask?.cancel()
             clearPendingTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled else { return }
-                self?.pendingProgrammaticPageIndex = nil
-                self?.clearPendingTask = nil
+                if !Task.isCancelled { self?.clearPendingNavigation() }
             }
         }
 
         func observe(_ view: AnnotationPDFView) {
             view.onViewportGlideSettled = { [weak self, weak view] in
                 guard let self, let view else { return }
-                if self.pendingProgrammaticPageIndex != nil {
-                    // Keep the user's chosen target page instead of reading a
-                    // potentially stale PDFView.currentPage on the same frame
-                    // the scroll finished.
-                    self.finishProgrammaticPageNavigation()
-                } else {
-                    self.syncObservedPage(from: view)
-                }
+                if self.pendingPageIndex != nil { self.finishProgrammaticNavigation() } else { self.syncObservedPage(from: view) }
             }
             view.onViewportGlideCancelled = { [weak self, weak view] in
                 guard let self, let view else { return }
-                self.pendingProgrammaticPageIndex = nil
-                self.clearPendingTask?.cancel()
-                self.clearPendingTask = nil
+                self.clearPendingNavigation()
                 self.syncObservedPage(from: view)
             }
-            observer = NotificationCenter.default.addObserver(
-                forName: .PDFViewPageChanged,
-                object: view,
-                queue: .main
-            ) { [weak self, weak view] _ in
+            observer = NotificationCenter.default.addObserver(forName: .PDFViewPageChanged, object: view, queue: nil) { [weak self, weak view] _ in
+                if Thread.isMainThread, MainActor.assumeIsolated({ view?.isViewportGlideActive ?? false }) { return }
                 Task { @MainActor [weak self, weak view] in
-                    guard let self, let view else { return }
-                    // Avoid intermediate page flicker while gliding across pages.
-                    guard !view.isViewportGlideActive else { return }
-                    if let pending = self.pendingProgrammaticPageIndex {
-                        let current = view.currentPage.flatMap { view.document?.validPageIndex(for: $0) }
-                        if current == pending {
-                            self.pendingProgrammaticPageIndex = nil
-                            self.clearPendingTask?.cancel()
-                            self.clearPendingTask = nil
-                        }
+                    guard let self, let view, !view.isViewportGlideActive else { return }
+                    if let pending = self.pendingPageIndex {
+                        if view.currentPage.flatMap({ view.document?.validPageIndex(for: $0) }) == pending { self.clearPendingNavigation() }
                         return
                     }
                     self.syncObservedPage(from: view)
@@ -265,17 +195,13 @@ struct PDFKitPageView: NSViewRepresentable {
         }
 
         private func syncObservedPage(from view: PDFView) {
-            guard let page = view.currentPage,
-                  let pageIndex = view.document?.validPageIndex(for: page) else { return }
-            self.lastObservedPageIndex = pageIndex
-            if self.selectedPageIndex.wrappedValue != pageIndex {
-                self.selectedPageIndex.wrappedValue = pageIndex
-            }
+            guard let page = view.currentPage, let idx = view.document?.validPageIndex(for: page) else { return }
+            lastObservedPageIndex = idx
+            if documentManager.selectedPageIndex != idx { documentManager.selectedPageIndex = idx }
         }
 
         func stopObserving() {
-            clearPendingTask?.cancel()
-            clearPendingTask = nil
+            clearPendingNavigation()
             if let observer { NotificationCenter.default.removeObserver(observer) }
         }
     }

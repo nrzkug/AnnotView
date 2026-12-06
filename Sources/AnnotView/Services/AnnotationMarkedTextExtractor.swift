@@ -2,8 +2,7 @@ import CoreGraphics
 import Foundation
 import PDFKit
 
-/// Extracts the underlying PDF text covered by an annotation's quad points
-/// off the main thread so opening documents with many annotations does not block the UI.
+/// Extracts the underlying PDF text covered by an annotation's quad points off the main thread.
 enum AnnotationMarkedTextExtractor {
     struct Request: Sendable {
         let id: UUID
@@ -20,95 +19,76 @@ enum AnnotationMarkedTextExtractor {
 
     private actor DocumentCache {
         static let shared = DocumentCache()
-        private var cached: (url: URL, signature: DocumentFileWatcher.Signature, document: PDFDocument)?
+        private var cached: (path: String, signature: PDFFileSignature, document: PDFDocument)?
+        private var evictionTask: Task<Void, Never>?
+
+        private func cancelEviction() { evictionTask?.cancel(); evictionTask = nil }
+
+        func invalidate(for url: URL) {
+            if cached?.path == url.resolvingSymlinksInPath().path { cached = nil; cancelEviction() }
+        }
 
         func extract(requests: [Request], documentURL: URL) -> [Result] {
+            cancelEviction()
             guard !Task.isCancelled else { return [] }
-            let currentSignature = DocumentFileWatcher.Signature.current(for: documentURL)
+            let path = documentURL.resolvingSymlinksInPath().path
+            let sig = PDFFileSignature.current(atPath: path)
             let pdfDocument: PDFDocument
-            if let cached,
-               let currentSignature,
-               cached.url == documentURL,
-               cached.signature == currentSignature {
+            if let cached, let sig, cached.path == path, cached.signature == sig {
                 pdfDocument = cached.document
             } else {
-                guard let opened = PDFDocument(url: documentURL) else {
-                    cached = nil
-                    return []
-                }
-                if let currentSignature {
-                    cached = (url: documentURL, signature: currentSignature, document: opened)
-                } else {
-                    cached = nil
-                }
+                guard let opened = PDFDocument(url: documentURL) else { cached = nil; return [] }
+                cached = sig.map { (path, $0, opened) }
                 pdfDocument = opened
+            }
+            defer {
+                evictionTask = Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    cached = nil; evictionTask = nil
+                }
             }
 
             let grouped = Dictionary(grouping: requests, by: \.pageIndex)
             var results: [Result] = []
             results.reserveCapacity(requests.count)
-
             for pageIndex in grouped.keys.sorted() {
                 if Task.isCancelled { return [] }
-                guard let page = pdfDocument.page(at: pageIndex),
-                      let pageRequests = grouped[pageIndex] else { continue }
-                for request in pageRequests {
+                guard let page = pdfDocument.page(at: pageIndex) else { continue }
+                for req in grouped[pageIndex] ?? [] {
                     if Task.isCancelled { return [] }
-                    let text = extractText(quadPoints: request.quadPoints, on: page)
-                    results.append(Result(id: request.id, sourceID: request.sourceID, text: text))
+                    results.append(Result(id: req.id, sourceID: req.sourceID, text: extractText(quadPoints: req.quadPoints, on: page)))
                 }
             }
             return results
         }
     }
 
-    static func extractAsync(
-        requests: [Request],
-        documentURL: URL
-    ) async -> [Result] {
-        guard !requests.isEmpty else { return [] }
-        return await Task.detached(priority: .utility) {
-            await DocumentCache.shared.extract(requests: requests, documentURL: documentURL)
-        }.value
+    static func invalidateCache(for documentURL: URL) {
+        Task { await DocumentCache.shared.invalidate(for: documentURL) }
     }
 
-    static func extractText(
-        quadPoints: [CGPoint],
-        pageIndex: Int,
-        in document: PDFDocument?
-    ) -> String? {
-        guard quadPoints.count >= 4,
-              let page = document?.page(at: pageIndex) else {
-            return nil
-        }
+    static func extractAsync(requests: [Request], documentURL: URL) async -> [Result] {
+        guard !requests.isEmpty else { return [] }
+        return await DocumentCache.shared.extract(requests: requests, documentURL: documentURL)
+    }
+
+    static func extractText(quadPoints: [CGPoint], pageIndex: Int, in document: PDFDocument?) -> String? {
+        guard quadPoints.count >= 4, let page = document?.page(at: pageIndex) else { return nil }
         return extractText(quadPoints: quadPoints, on: page)
     }
 
-    private static func extractText(
-        quadPoints: [CGPoint],
-        on page: PDFPage
-    ) -> String? {
+    private static func extractText(quadPoints: [CGPoint], on page: PDFPage) -> String? {
         guard quadPoints.count >= 4 else { return nil }
         var parts: [String] = []
         parts.reserveCapacity(quadPoints.count / 4)
-        for index in stride(from: 0, through: quadPoints.count - 4, by: 4) {
-            let p0 = quadPoints[index]
-            let p1 = quadPoints[index + 1]
-            let p2 = quadPoints[index + 2]
-            let p3 = quadPoints[index + 3]
-            let minX = min(min(p0.x, p1.x), min(p2.x, p3.x))
-            let maxX = max(max(p0.x, p1.x), max(p2.x, p3.x))
-            let minY = min(min(p0.y, p1.y), min(p2.y, p3.y))
-            let maxY = max(max(p0.y, p1.y), max(p2.y, p3.y))
-            let rect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-            guard let text = page.selection(for: rect)?.string else { continue }
-            parts.append(text)
+        for i in stride(from: 0, through: quadPoints.count - 4, by: 4) {
+            let xs = (0..<4).map { quadPoints[i + $0].x }, ys = (0..<4).map { quadPoints[i + $0].y }
+            let rect = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+            if let text = page.selection(for: rect)?.string { parts.append(text) }
         }
-        guard !parts.isEmpty else { return nil }
         let joined = parts.joined(separator: " ")
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+            .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
         return joined.isEmpty ? nil : joined
     }
 }

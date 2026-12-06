@@ -1,14 +1,10 @@
 import CoreGraphics
 import Foundation
 
-/// Generates Acrobat-, Preview-, and Chrome-compatible PDF `/AP` (`/N` Form XObject)
-/// appearance streams directly in PDF user space.
+/// Generates Acrobat-, Preview-, and Chrome-compatible PDF `/AP` (`/N` Form XObject) appearance streams.
 enum PDFAppearanceGenerator {
     struct Color: Sendable {
-        let red: Double
-        let green: Double
-        let blue: Double
-        let opacity: Double
+        let red, green, blue, opacity: Double
 
         init(red: Double, green: Double, blue: Double, opacity: Double = 1.0) {
             self.red = min(max(red, 0), 1)
@@ -18,252 +14,89 @@ enum PDFAppearanceGenerator {
         }
 
         init(_ color: Annotation.Color) {
-            self.init(
-                red: Double(color.red),
-                green: Double(color.green),
-                blue: Double(color.blue),
-                opacity: Double(color.alpha)
-            )
+            self.init(red: Double(color.red), green: Double(color.green), blue: Double(color.blue), opacity: Double(color.alpha))
         }
     }
 
-    // MARK: - Highlight
-
-    /// Generates a Highlight Form XObject stream using `/BM /Multiply` so text underneath
-    /// stays crisp in Acrobat, Preview, and Chrome.
-    ///
-    /// - Parameters:
-    ///   - quads: Quadrilaterals in PDF user space (Acrobat Z-order: TL, TR, BL, BR).
-    ///   - rect: Bounding `/Rect` of the annotation in PDF user space.
-    ///   - color: Fill color and opacity.
-    static func highlightStream(
-        quads: [PDFMarkupQuad],
-        rect: CGRect,
-        color: Color
-    ) -> PDFObject {
-        var commands: [String] = []
-        commands.append("q")
-        commands.append("/GS0 gs")
-        commands.append("\(fmt(color.red)) \(fmt(color.green)) \(fmt(color.blue)) rg")
-
-        for quad in quads {
-            // Walk perimeter: topLeft -> topRight -> bottomRight -> bottomLeft -> close
-            commands.append("\(fmt(quad.topLeft.x)) \(fmt(quad.topLeft.y)) m")
-            commands.append("\(fmt(quad.topRight.x)) \(fmt(quad.topRight.y)) l")
-            commands.append("\(fmt(quad.bottomRight.x)) \(fmt(quad.bottomRight.y)) l")
-            commands.append("\(fmt(quad.bottomLeft.x)) \(fmt(quad.bottomLeft.y)) l")
-            commands.append("h")
-        }
-        if !quads.isEmpty {
-            commands.append("f")
-        }
-        commands.append("Q")
-
-        let streamData = Data((commands.joined(separator: "\n") + "\n").utf8)
-        let extGState: PDFObject = .dict([
-            "Type": .name("ExtGState"),
-            "BM": .name("Multiply"),
-            "ca": .real(color.opacity),
-            "CA": .real(color.opacity),
-        ])
-        let resources: PDFObject = .dict([
-            "ExtGState": .dict(["GS0": extGState]),
-        ])
-        let dict: [String: PDFObject] = [
-            "Type": .name("XObject"),
-            "Subtype": .name("Form"),
-            "FormType": .int(1),
-            "BBox": rectArray(rect),
-            "Resources": resources,
-            "Length": .int(Int64(streamData.count)),
-        ]
-        return .stream(dict: dict, data: streamData)
-    }
-
-    // MARK: - Underline
-
-    /// Generates an Underline Form XObject stream stroking the bottom edge of each quad.
-    static func underlineStream(
-        quads: [PDFMarkupQuad],
-        rect: CGRect,
-        color: Color
-    ) -> PDFObject {
-        var commands: [String] = []
-        commands.append("q")
-        commands.append("/GS0 gs")
-        commands.append("1 w")
-        commands.append("0 J")
-        commands.append("\(fmt(color.red)) \(fmt(color.green)) \(fmt(color.blue)) RG")
-
-        for quad in quads {
-            // Inset slightly upward from the bottom edge so a 1pt stroke is never clipped by BBox.
-            let leftDx = quad.topLeft.x - quad.bottomLeft.x
-            let leftDy = quad.topLeft.y - quad.bottomLeft.y
-            let leftLen = hypot(leftDx, leftDy)
-            let rightDx = quad.topRight.x - quad.bottomRight.x
-            let rightDy = quad.topRight.y - quad.bottomRight.y
-            let rightLen = hypot(rightDx, rightDy)
-
-            let start: CGPoint
-            let end: CGPoint
-            if leftLen > 1.0 && rightLen > 1.0 {
-                let inset = min(0.5, min(leftLen, rightLen) * 0.1)
-                start = CGPoint(
-                    x: quad.bottomLeft.x + (leftDx / leftLen) * inset,
-                    y: quad.bottomLeft.y + (leftDy / leftLen) * inset
-                )
-                end = CGPoint(
-                    x: quad.bottomRight.x + (rightDx / rightLen) * inset,
-                    y: quad.bottomRight.y + (rightDy / rightLen) * inset
-                )
-            } else {
-                start = quad.bottomLeft
-                end = quad.bottomRight
+    static func markupStream(subtype: String, quads: [PDFMarkupQuad], rect: CGRect, color: Color) -> PDFObject? {
+        var cmds: [String] = ["q", "/GS0 gs"]
+        switch subtype {
+        case "Highlight":
+            cmds.append("\(fmt(color.red)) \(fmt(color.green)) \(fmt(color.blue)) rg")
+            for q in quads {
+                cmds.append("\(fmt(q.topLeft.x)) \(fmt(q.topLeft.y)) m")
+                cmds.append("\(fmt(q.topRight.x)) \(fmt(q.topRight.y)) l")
+                cmds.append("\(fmt(q.bottomRight.x)) \(fmt(q.bottomRight.y)) l")
+                cmds.append("\(fmt(q.bottomLeft.x)) \(fmt(q.bottomLeft.y)) l")
+                cmds.append("h")
             }
+            if !quads.isEmpty { cmds.append("f") }
+            cmds.append("Q")
+            return formXObject(body: cmds.joined(separator: "\n") + "\n", bbox: rectArray(rect), opacity: color.opacity, blendMode: "Multiply")
 
-            commands.append("\(fmt(start.x)) \(fmt(start.y)) m")
-            commands.append("\(fmt(end.x)) \(fmt(end.y)) l")
-            commands.append("S")
+        case "Underline", "StrikeOut":
+            cmds += ["1 w", "0 J", "\(fmt(color.red)) \(fmt(color.green)) \(fmt(color.blue)) RG"]
+            for q in quads {
+                let (start, end): (CGPoint, CGPoint)
+                if subtype == "Underline" {
+                    let lDx = q.topLeft.x - q.bottomLeft.x, lDy = q.topLeft.y - q.bottomLeft.y, lLen = hypot(lDx, lDy)
+                    let rDx = q.topRight.x - q.bottomRight.x, rDy = q.topRight.y - q.bottomRight.y, rLen = hypot(rDx, rDy)
+                    if lLen > 1 && rLen > 1 {
+                        let inset = min(0.5, min(lLen, rLen) * 0.1)
+                        start = CGPoint(x: q.bottomLeft.x + (lDx / lLen) * inset, y: q.bottomLeft.y + (lDy / lLen) * inset)
+                        end = CGPoint(x: q.bottomRight.x + (rDx / rLen) * inset, y: q.bottomRight.y + (rDy / rLen) * inset)
+                    } else {
+                        (start, end) = (q.bottomLeft, q.bottomRight)
+                    }
+                } else {
+                    start = CGPoint(x: (q.bottomLeft.x + q.topLeft.x) * 0.5, y: (q.bottomLeft.y + q.topLeft.y) * 0.5)
+                    end = CGPoint(x: (q.bottomRight.x + q.topRight.x) * 0.5, y: (q.bottomRight.y + q.topRight.y) * 0.5)
+                }
+                cmds.append("\(fmt(start.x)) \(fmt(start.y)) m\n\(fmt(end.x)) \(fmt(end.y)) l\nS")
+            }
+            cmds.append("Q")
+            return formXObject(body: cmds.joined(separator: "\n") + "\n", bbox: rectArray(rect), opacity: color.opacity)
+
+        default:
+            return nil
         }
-        commands.append("Q")
-
-        let streamData = Data((commands.joined(separator: "\n") + "\n").utf8)
-        let extGState: PDFObject = .dict([
-            "Type": .name("ExtGState"),
-            "ca": .real(color.opacity),
-            "CA": .real(color.opacity),
-        ])
-        let resources: PDFObject = .dict([
-            "ExtGState": .dict(["GS0": extGState]),
-        ])
-        let dict: [String: PDFObject] = [
-            "Type": .name("XObject"),
-            "Subtype": .name("Form"),
-            "FormType": .int(1),
-            "BBox": rectArray(rect),
-            "Resources": resources,
-            "Length": .int(Int64(streamData.count)),
-        ]
-        return .stream(dict: dict, data: streamData)
     }
 
-    // MARK: - StrikeOut
-
-    /// Generates a StrikeOut Form XObject stream stroking along the vertical midpoint of each quad.
-    static func strikeOutStream(
-        quads: [PDFMarkupQuad],
-        rect: CGRect,
-        color: Color
-    ) -> PDFObject {
-        var commands: [String] = []
-        commands.append("q")
-        commands.append("/GS0 gs")
-        commands.append("1 w")
-        commands.append("0 J")
-        commands.append("\(fmt(color.red)) \(fmt(color.green)) \(fmt(color.blue)) RG")
-
-        for quad in quads {
-            let start = CGPoint(
-                x: (quad.bottomLeft.x + quad.topLeft.x) * 0.5,
-                y: (quad.bottomLeft.y + quad.topLeft.y) * 0.5
-            )
-            let end = CGPoint(
-                x: (quad.bottomRight.x + quad.topRight.x) * 0.5,
-                y: (quad.bottomRight.y + quad.topRight.y) * 0.5
-            )
-            commands.append("\(fmt(start.x)) \(fmt(start.y)) m")
-            commands.append("\(fmt(end.x)) \(fmt(end.y)) l")
-            commands.append("S")
-        }
-        commands.append("Q")
-
-        let streamData = Data((commands.joined(separator: "\n") + "\n").utf8)
-        let extGState: PDFObject = .dict([
-            "Type": .name("ExtGState"),
-            "ca": .real(color.opacity),
-            "CA": .real(color.opacity),
-        ])
-        let resources: PDFObject = .dict([
-            "ExtGState": .dict(["GS0": extGState]),
-        ])
-        let dict: [String: PDFObject] = [
-            "Type": .name("XObject"),
-            "Subtype": .name("Form"),
-            "FormType": .int(1),
-            "BBox": rectArray(rect),
-            "Resources": resources,
-            "Length": .int(Int64(streamData.count)),
-        ]
-        return .stream(dict: dict, data: streamData)
-    }
-
-    // MARK: - Text (Sticky Note)
-
-    /// Generates a clean 20×20 sticky-note speech-bubble icon Form XObject.
     static func noteStream(color: Color) -> PDFObject {
-        // Darkened border for crisp contrast on light pages.
-        let strokeR = max(0, color.red * 0.45)
-        let strokeG = max(0, color.green * 0.45)
-        let strokeB = max(0, color.blue * 0.45)
-
-        let commands: [String] = [
-            "q",
-            "/GS0 gs",
-            "\(fmt(color.red)) \(fmt(color.green)) \(fmt(color.blue)) rg",
-            "\(fmt(strokeR)) \(fmt(strokeG)) \(fmt(strokeB)) RG",
-            "1 w",
-            "1 j",
-            "1 J",
-            // Speech bubble body inside 20x20 box
-            "3.5 18 m",
-            "16.5 18 l",
-            "17.88 18 19 16.88 19 15.5 c",
-            "19 7.5 l",
-            "19 6.12 17.88 5 16.5 5 c",
-            "9 5 l",
-            "4.5 1.5 l",
-            "5.5 5 l",
-            "3.5 5 l",
-            "2.12 5 1 6.12 1 7.5 c",
-            "1 15.5 l",
-            "1 16.88 2.12 18 3.5 18 c",
-            "h",
-            "B",
-            // Horizontal note lines inside the bubble
-            "0.9 w",
-            "4.5 13.5 m 15.5 13.5 l S",
-            "4.5 10.75 m 15.5 10.75 l S",
-            "4.5 8 m 11.5 8 l S",
-            "Q",
-        ]
-
-        let streamData = Data((commands.joined(separator: "\n") + "\n").utf8)
-        let extGState: PDFObject = .dict([
-            "Type": .name("ExtGState"),
-            "ca": .real(color.opacity),
-            "CA": .real(color.opacity),
-        ])
-        let resources: PDFObject = .dict([
-            "ExtGState": .dict(["GS0": extGState]),
-        ])
-        let dict: [String: PDFObject] = [
-            "Type": .name("XObject"),
-            "Subtype": .name("Form"),
-            "FormType": .int(1),
-            "BBox": .array([.int(0), .int(0), .int(20), .int(20)]),
-            "Resources": resources,
-            "Length": .int(Int64(streamData.count)),
-        ]
-        return .stream(dict: dict, data: streamData)
+        let sr = max(0, color.red * 0.45), sg = max(0, color.green * 0.45), sb = max(0, color.blue * 0.45)
+        let body = """
+        q
+        /GS0 gs
+        \(fmt(color.red)) \(fmt(color.green)) \(fmt(color.blue)) rg
+        \(fmt(sr)) \(fmt(sg)) \(fmt(sb)) RG
+        1 w
+        1 j
+        1 J
+        3.5 18 m
+        16.5 18 l
+        17.88 18 19 16.88 19 15.5 c
+        19 7.5 l
+        19 6.12 17.88 5 16.5 5 c
+        9 5 l
+        4.5 1.5 l
+        5.5 5 l
+        3.5 5 l
+        2.12 5 1 6.12 1 7.5 c
+        1 15.5 l
+        1 16.88 2.12 18 3.5 18 c
+        h
+        B
+        0.9 w
+        4.5 13.5 m 15.5 13.5 l S
+        4.5 10.75 m 15.5 10.75 l S
+        4.5 8 m 11.5 8 l S
+        Q
+        """ + "\n"
+        return formXObject(body: body, bbox: .array([.int(0), .int(0), .int(20), .int(20)]), opacity: color.opacity)
     }
 
-    // MARK: - Caret
-
-    /// Generates the exact Caret Form XObject stream matching `MuPDFBridge.c:write_caret_appearance_stream`.
     static func caretStream(color: Color) -> PDFObject {
-        let r = fmt(color.red)
-        let g = fmt(color.green)
-        let b = fmt(color.blue)
+        let r = fmt(color.red), g = fmt(color.green), b = fmt(color.blue)
         let glyph = """
         \(r) \(g) \(b) RG
         0.6007 w
@@ -275,93 +108,43 @@ enum PDFAppearanceGenerator {
         f
         S
         """
-
-        let body: String
-        var dict: [String: PDFObject] = [
-            "Type": .name("XObject"),
-            "Subtype": .name("Form"),
-            "FormType": .int(1),
-            "BBox": .array([
-                .real(-0.30035),
-                .real(-0.30035),
-                .real(7.94575),
-                .real(6.30735),
-            ]),
-        ]
-
+        let bbox: PDFObject = .array([.real(-0.30035), .real(-0.30035), .real(7.94575), .real(6.30735)])
         if color.opacity < 0.999 {
-            body = "q\n/GS0 gs\n\(glyph)\nQ\n"
-            dict["Resources"] = .dict([
-                "ExtGState": .dict([
-                    "GS0": .dict([
-                        "Type": .name("ExtGState"),
-                        "ca": .real(color.opacity),
-                        "CA": .real(color.opacity),
-                    ]),
-                ]),
-            ])
-        } else {
-            body = glyph + "\n"
+            return formXObject(body: "q\n/GS0 gs\n\(glyph)\nQ\n", bbox: bbox, opacity: color.opacity)
         }
-
-        let streamData = Data(body.utf8)
-        dict["Length"] = .int(Int64(streamData.count))
-        return .stream(dict: dict, data: streamData)
+        return formXObject(body: glyph + "\n", bbox: bbox, opacity: nil)
     }
 
-    // MARK: - Helpers
-
-    /// Convenience dispatcher for markup subtypes (`Highlight`, `Underline`, `StrikeOut`).
-    static func markupStream(
-        subtype: String,
-        quads: [PDFMarkupQuad],
-        rect: CGRect,
-        color: Color
-    ) -> PDFObject? {
-        switch subtype {
-        case "Highlight":
-            return highlightStream(quads: quads, rect: rect, color: color)
-        case "Underline":
-            return underlineStream(quads: quads, rect: rect, color: color)
-        case "StrikeOut":
-            return strikeOutStream(quads: quads, rect: rect, color: color)
-        default:
-            return nil
-        }
-    }
-
-    /// Computes the axis-aligned bounding rectangle of a list of quads in PDF user space.
     static func boundingRect(for quads: [PDFMarkupQuad]) -> CGRect {
-        var minX = CGFloat.greatestFiniteMagnitude
-        var minY = CGFloat.greatestFiniteMagnitude
-        var maxX = -CGFloat.greatestFiniteMagnitude
-        var maxY = -CGFloat.greatestFiniteMagnitude
-        for quad in quads {
-            for pt in quad.points {
-                minX = min(minX, pt.x)
-                minY = min(minY, pt.y)
-                maxX = max(maxX, pt.x)
-                maxY = max(maxY, pt.y)
-            }
+        let pts = quads.flatMap(\.points)
+        guard let first = pts.first else { return .zero }
+        var minX = first.x, minY = first.y, maxX = first.x, maxY = first.y
+        for p in pts.dropFirst() {
+            minX = min(minX, p.x); minY = min(minY, p.y)
+            maxX = max(maxX, p.x); maxY = max(maxY, p.y)
         }
-        guard minX <= maxX, minY <= maxY else { return .zero }
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
-    private static func rectArray(_ rect: CGRect) -> PDFObject {
-        .array([
-            .real(Double(rect.minX)),
-            .real(Double(rect.minY)),
-            .real(Double(rect.maxX)),
-            .real(Double(rect.maxY)),
-        ])
+    private static func formXObject(body: String, bbox: PDFObject, opacity: Double?, blendMode: String? = nil) -> PDFObject {
+        let data = Data(body.utf8)
+        var dict: [String: PDFObject] = [
+            "Type": .name("XObject"), "Subtype": .name("Form"), "FormType": .int(1),
+            "BBox": bbox, "Length": .int(Int64(data.count)),
+        ]
+        if let opacity {
+            var gs: [String: PDFObject] = ["Type": .name("ExtGState"), "ca": .real(opacity), "CA": .real(opacity)]
+            if let blendMode { gs["BM"] = .name(blendMode) }
+            dict["Resources"] = .dict(["ExtGState": .dict(["GS0": .dict(gs)])])
+        }
+        return .stream(dict: dict, data: data)
     }
 
-    private static func fmt(_ value: Double) -> String {
-        PDFSerializer.formatNumber(value)
+    private static func rectArray(_ r: CGRect) -> PDFObject {
+        .array([.real(Double(r.minX)), .real(Double(r.minY)), .real(Double(r.maxX)), .real(Double(r.maxY))])
     }
 
-    private static func fmt(_ value: CGFloat) -> String {
+    private static func fmt<T: BinaryFloatingPoint>(_ value: T) -> String {
         PDFSerializer.formatNumber(Double(value))
     }
 }

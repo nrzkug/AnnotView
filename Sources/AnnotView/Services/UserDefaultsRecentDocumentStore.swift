@@ -1,43 +1,37 @@
 import Foundation
 
 @MainActor
+protocol RecentDocumentStoring {
+    func load() -> [URL]
+    func record(_ url: URL) -> [URL]
+    func clear()
+}
+
+@MainActor
 final class UserDefaultsRecentDocumentStore: RecentDocumentStoring {
     private let defaults: UserDefaults
     private let fileManager: FileManager
     private let key: String
     private let maximumCount: Int
 
-    init(
-        defaults: UserDefaults = .standard,
-        fileManager: FileManager = .default,
-        key: String = "recentDocumentPaths",
-        maximumCount: Int = 10
-    ) {
+    init(defaults: UserDefaults = .standard, fileManager: FileManager = .default, key: String = "recentDocumentPaths", maximumCount: Int = 10) {
         precondition(maximumCount > 0)
-        self.defaults = defaults
-        self.fileManager = fileManager
-        self.key = key
-        self.maximumCount = maximumCount
+        (self.defaults, self.fileManager, self.key, self.maximumCount) = (defaults, fileManager, key, maximumCount)
     }
 
     func load() -> [URL] {
-        let paths = defaults.stringArray(forKey: key) ?? []
-        return paths
-            .filter(fileManager.fileExists(atPath:))
-            .map(URL.init(fileURLWithPath:))
+        (defaults.stringArray(forKey: key) ?? []).filter(fileManager.fileExists(atPath:)).map(URL.init(fileURLWithPath:))
     }
 
     func record(_ url: URL) -> [URL] {
-        let standardized = url.standardizedFileURL
-        var documents = load()
-        documents.removeAll { $0.standardizedFileURL == standardized }
-        documents.insert(standardized, at: 0)
-        documents = Array(documents.prefix(maximumCount))
-        defaults.set(documents.map(\.path), forKey: key)
-        return documents
+        let std = url.standardizedFileURL
+        var docs = load()
+        docs.removeAll { $0.standardizedFileURL == std }
+        docs.insert(std, at: 0)
+        docs = Array(docs.prefix(maximumCount))
+        defaults.set(docs.map(\.path), forKey: key)
+        return docs
     }
 
-    func clear() {
-        defaults.removeObject(forKey: key)
-    }
+    func clear() { defaults.removeObject(forKey: key) }
 }
