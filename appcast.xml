@@ -6,6 +6,17 @@
         <description>Signed release feed for AnnotView.</description>
         <language>en</language>
         <item>
+            <title>0.8.0</title>
+            <pubDate>Fri, 18 Dec 2026 00:23:30 +0800</pubDate>
+            <link>https://github.com/nrzkug/AnnotView</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/nrzkug/AnnotView/releases/tag/v0.8.0</sparkle:fullReleaseNotesLink>
+            <sparkle:version>17</sparkle:version>
+            <sparkle:shortVersionString>0.8.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/nrzkug/AnnotView/releases/download/v0.8.0/AnnotView-v0.8.0-macos-arm64.zip" length="4014575" type="application/octet-stream" sparkle:edSignature="Q3ooFMsIDBWmLGfg2ImnKFRCQrXwg6kVAwo9aL0a7MKMpg6gPhztdts24mTrwVTyj+TwwLHE73gn7opoVWIYBg=="/>
+        </item>
+        <item>
             <title>0.7.0</title>
             <pubDate>Mon, 07 Dec 2026 00:48:16 +0800</pubDate>
             <link>https://github.com/nrzkug/AnnotView</link>
