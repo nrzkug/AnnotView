@@ -41,14 +41,20 @@ final class FirstResponderUndoState {
 
     init() {
         let names: [Notification.Name] = [
-            NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+            NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSWindow.willCloseNotification,
+            NSPopover.didCloseNotification,
             NSText.didBeginEditingNotification, NSText.didEndEditingNotification, NSText.didChangeNotification,
             .NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange, .NSUndoManagerDidCloseUndoGroup,
             .annotViewFirstResponderDidChange,
         ]
-        observers = names.map {
-            NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+        observers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refresh()
+                    if name == NSWindow.willCloseNotification || name == NSPopover.didCloseNotification {
+                        DispatchQueue.main.async { self?.refresh() }
+                    }
+                }
             }
         }
         refresh()
@@ -146,14 +152,27 @@ final class AnnotViewApplicationModel {
 
 final class AnnotViewAppDelegate: NSObject, NSApplicationDelegate {
     private var documentController: PDFDocumentController?
-    private var openedInitialDocument = false
+    private(set) var openedInitialDocument = false
+    private var initialOpenPanelTask: Task<Void, Never>?
 
     private var cliPDFPath: String? {
         CommandLine.arguments.dropFirst().first { !$0.hasPrefix("-") && $0.lowercased().hasSuffix(".pdf") }
     }
 
+    private var isLaunchingToOpenDocuments: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
+        return event.eventID == AEEventID(kAEOpenDocuments)
+    }
+
+    @MainActor private func cancelInitialOpenPanelFallback() {
+        initialOpenPanelTask?.cancel()
+        initialOpenPanelTask = nil
+    }
+
     @MainActor private func openPDF(at url: URL) {
         openedInitialDocument = true
+        cancelInitialOpenPanelFallback()
+        (NSDocumentController.shared as? PDFDocumentController)?.cancelActiveOpenPanel()
         NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, _ in }
     }
 
@@ -165,10 +184,16 @@ final class AnnotViewAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         AnnotViewApplicationModel.shared.updater.start()
         if let path = cliPDFPath { openPDF(at: URL(fileURLWithPath: path)); return }
-        DispatchQueue.main.async { [weak self] in
-            if self?.openedInitialDocument == false && NSDocumentController.shared.documents.isEmpty {
-                NSDocumentController.shared.openDocument(nil)
-            }
+        guard !openedInitialDocument, !isLaunchingToOpenDocuments else { return }
+        // Give Launch Services a brief window to deliver an open-document Apple Event
+        // before falling back to an Open Panel on bare app launch.
+        initialOpenPanelTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self,
+                  !self.openedInitialDocument,
+                  NSDocumentController.shared.documents.isEmpty,
+                  !NSApp.windows.contains(where: { $0 is NSOpenPanel && $0.isVisible }) else { return }
+            NSDocumentController.shared.openDocument(nil)
         }
     }
 
@@ -177,11 +202,26 @@ final class AnnotViewAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) { urls.forEach(openPDF(at:)) }
-    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { cliPDFPath == nil && NSDocumentController.shared.documents.isEmpty }
-    func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool { NSDocumentController.shared.openDocument(nil); return true }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { NSDocumentController.shared.openDocument(nil); return false }
+
+    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        cliPDFPath == nil && !openedInitialDocument && !isLaunchingToOpenDocuments && NSDocumentController.shared.documents.isEmpty
+    }
+
+    func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        guard !openedInitialDocument, NSDocumentController.shared.documents.isEmpty else { return false }
+        cancelInitialOpenPanelFallback()
+        NSDocumentController.shared.openDocument(nil)
         return true
     }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            cancelInitialOpenPanelFallback()
+            NSDocumentController.shared.openDocument(nil)
+            return false
+        }
+        return true
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }

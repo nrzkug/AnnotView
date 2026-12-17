@@ -104,6 +104,90 @@ struct RenderServicesOptimizationTests {
     }
 
     @Test
+    func transparentOverlayFastPathIsBitIdenticalToMultiply() throws {
+        func makeHighlight(_ rect: CGRect, color: Annotation.Color = .yellow) -> Annotation {
+            Annotation(
+                kind: .highlight,
+                pageIndex: 0,
+                bounds: rect,
+                quadPoints: [
+                    CGPoint(x: rect.minX, y: rect.maxY),
+                    CGPoint(x: rect.maxX, y: rect.maxY),
+                    CGPoint(x: rect.minX, y: rect.minY),
+                    CGPoint(x: rect.maxX, y: rect.minY),
+                ],
+                color: color
+            )
+        }
+        let width = 300, height = 300
+        func render(_ list: [Annotation], transparent: Bool) throws -> [UInt8] {
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let ctx = try #require(CGContext(
+                data: &pixels, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            AnnotationOverlayRenderer.draw(list, context: ctx, isTransparentOverlay: transparent)
+            return pixels
+        }
+
+        // Disjoint highlights (fast .normal path)
+        let disjoint = [
+            makeHighlight(CGRect(x: 20, y: 20, width: 120, height: 14), color: .yellow),
+            makeHighlight(CGRect(x: 20, y: 50, width: 140, height: 14), color: .green),
+            Annotation(kind: .note, pageIndex: 0, bounds: CGRect(x: 200, y: 100, width: 20, height: 20), color: .yellow),
+        ]
+        #expect(try render(disjoint, transparent: true) == render(disjoint, transparent: false))
+
+        // Overlapping highlights (must fall back to .multiply and still match bit-for-bit)
+        let overlapping = [
+            makeHighlight(CGRect(x: 20, y: 20, width: 120, height: 20), color: .yellow),
+            makeHighlight(CGRect(x: 60, y: 25, width: 120, height: 20), color: Annotation.Color(red: 0.2, green: 0.7, blue: 0.9, alpha: 0.4)),
+        ]
+        #expect(try render(overlapping, transparent: true) == render(overlapping, transparent: false))
+    }
+
+    @Test @MainActor
+    func overlaySkipsRedrawWhenOnlyNonVisualFieldsChange() throws {
+        let data = Self.makeSyntheticPDFData(pageCount: 1) { _ in "Page 1" }
+        let doc = try #require(PDFDocument(data: data))
+        let page0 = try #require(doc.page(at: 0))
+        let pdfView = AnnotationPDFView(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        pdfView.document = doc
+
+        let initial = Annotation(
+            sourceID: "10 0 R", kind: .highlight, pageIndex: 0,
+            bounds: CGRect(x: 20, y: 20, width: 80, height: 12),
+            contents: "Old comment", markedText: nil, color: .yellow, status: .none
+        )
+        let overlay = AnnotationPageOverlayView(
+            pdfView: pdfView, page: page0, pageIndex: 0, annotations: [initial],
+            hoveredAnnotationID: nil, transientAnnotationID: nil, selectedAnnotationID: nil
+        )
+        #expect(overlay.displayInvalidationCount == 0)
+        #expect(!overlay.isHidden)
+
+        // Updating markedText / contents / status should NOT trigger a CPU redraw
+        var metadataUpdated = initial
+        metadataUpdated.markedText = "Extracted text"
+        metadataUpdated.contents = "Edited comment"
+        metadataUpdated.status = .accepted
+        overlay.annotations = [metadataUpdated]
+        #expect(overlay.displayInvalidationCount == 0)
+
+        // Moving bounds MUST trigger a CPU redraw
+        var moved = metadataUpdated
+        moved.bounds = CGRect(x: 40, y: 40, width: 80, height: 12)
+        overlay.annotations = [moved]
+        #expect(overlay.displayInvalidationCount == 1)
+
+        // Clearing annotations hides the overlay (releasing full-page backing store)
+        overlay.annotations = []
+        #expect(overlay.isHidden)
+    }
+
+    @Test
     func anchorBoundsComputesMultiQuadUnionWithoutCGPath() {
         let annot = Annotation(
             kind: .highlight,

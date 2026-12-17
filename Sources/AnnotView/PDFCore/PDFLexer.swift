@@ -173,12 +173,8 @@ struct PDFByteLexer {
                     ? (neg ? -Int64(bitPattern: mantissa) : Int64(bitPattern: mantissa))
                     : Int64(String(decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: pos - start), as: UTF8.self))
                 if let intVal {
-                    if !neg && intVal <= Int64(Int.max) {
-                        let afterFirst = position
-                        if let gen = readInt(), gen >= 0, readSingleByteToken() == 0x52 { // 'R'
-                            return .indirectRef(objNum: Int(intVal), genNum: gen)
-                        }
-                        position = afterFirst
+                    if !neg && intVal <= Int64(Int.max), let gen = consumeIndirectRefSuffix(base: base) {
+                        return .indirectRef(objNum: Int(intVal), genNum: gen)
                     }
                     return .int(intVal)
                 }
@@ -197,6 +193,65 @@ struct PDFByteLexer {
         if consumeKeyword("false") { return .bool(false) }
         position = saved
         return nil
+    }
+
+    /// Inline lookahead for `<gen> R` after a non-negative integer; never mutates `position` on miss.
+    @inline(__always)
+    private mutating func consumeIndirectRefSuffix(base: UnsafePointer<UInt8>) -> Int? {
+        var pos = position
+        // Skip whitespace (and rare comments)
+        while pos < count {
+            let b = base[pos]
+            if Self.isWhitespace(b) { pos &+= 1 }
+            else if b == 0x25 {
+                pos &+= 1
+                while pos < count {
+                    let c = base[pos]; pos &+= 1
+                    if c == 0x0A || c == 0x0D {
+                        if c == 0x0D && pos < count && base[pos] == 0x0A { pos &+= 1 }
+                        break
+                    }
+                }
+            } else { break }
+        }
+        // Fast reject: next token must start with ASCII digit
+        guard pos < count else { return nil }
+        let gFirst = base[pos]
+        guard gFirst >= 0x30 && gFirst <= 0x39 else { return nil }
+        var gen = Int(gFirst &- 0x30)
+        pos &+= 1
+        while pos < count {
+            let b = base[pos]
+            if b >= 0x30 && b <= 0x39 {
+                gen = gen &* 10 &+ Int(b &- 0x30)
+                if gen > 65_535 { return nil }
+                pos &+= 1
+            } else if Self.isWhitespaceOrDelimiter(b) {
+                break
+            } else {
+                return nil
+            }
+        }
+        // Skip whitespace before 'R'
+        while pos < count {
+            let b = base[pos]
+            if Self.isWhitespace(b) { pos &+= 1 }
+            else if b == 0x25 {
+                pos &+= 1
+                while pos < count {
+                    let c = base[pos]; pos &+= 1
+                    if c == 0x0A || c == 0x0D {
+                        if c == 0x0D && pos < count && base[pos] == 0x0A { pos &+= 1 }
+                        break
+                    }
+                }
+            } else { break }
+        }
+        guard pos < count, base[pos] == 0x52 else { return nil }
+        let after = pos &+ 1
+        guard after == count || Self.isWhitespaceOrDelimiter(base[after]) else { return nil }
+        position = after
+        return gen
     }
 
     private static let pow10: [Double] = [
@@ -346,6 +401,8 @@ struct PDFByteLexer {
         return (objNum, genNum, obj)
     }
 
+    private static let endstreamBytes: [UInt8] = Array("endstream".utf8)
+
     private mutating func readStreamBody(dict: [String: PDFObject], lengthResolver: ((PDFObject) -> Int?)?) -> Data {
         guard let base else { return Data() }
         if position < count {
@@ -353,7 +410,7 @@ struct PDFByteLexer {
             else if base[position] == 0x0A { position &+= 1 }
         }
         let streamStart = position
-        let endstream: [UInt8] = Array("endstream".utf8)
+        let endstream = Self.endstreamBytes
         let resolvedLen = dict["Length"].flatMap { $0.intValue ?? lengthResolver?($0) }
 
         if let len = resolvedLen, len >= 0, streamStart &+ len <= count {
@@ -418,7 +475,10 @@ struct PDFLexer {
 
     static func indexOf(_ needle: [UInt8], in data: Data, from start: Int = 0) -> Int? {
         guard !needle.isEmpty, start >= 0, start + needle.count <= data.count else { return nil }
-        return data.range(of: Data(needle), in: (data.startIndex + start)..<data.endIndex).map { $0.lowerBound - data.startIndex }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            return PDFByteLexer.indexOf(needle, base: base, count: raw.count, from: start)
+        }
     }
 
     static func lastIndexOf(_ needle: [UInt8], in data: Data, searchLimit: Int? = nil) -> Int? {

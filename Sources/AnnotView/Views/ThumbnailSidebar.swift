@@ -55,13 +55,19 @@ struct ThumbnailSidebar: View {
                             }
                         )) {
                             ForEach(0..<document.pageCount, id: \.self) { idx in
-                                PageThumbnailItem(pageIndex: idx, pendingCount: pending[idx] ?? 0, mediaHeight: mediaH)
-                                    .id(idx)
-                                    .onTapGesture {
-                                        if documentManager.selectedPageIndex == idx, !pageSelectionTapTracker.consumeSuppressedTap(for: idx) {
-                                            documentManager.navigateToPage(idx)
-                                        }
+                                PageThumbnailItem(
+                                    pageIndex: idx,
+                                    pendingCount: pending[idx] ?? 0,
+                                    mediaHeight: mediaH,
+                                    thumbnailRevision: documentManager.thumbnailRevision(for: idx)
+                                )
+                                .equatable()
+                                .id(idx)
+                                .onTapGesture {
+                                    if documentManager.selectedPageIndex == idx, !pageSelectionTapTracker.consumeSuppressedTap(for: idx) {
+                                        documentManager.navigateToPage(idx)
                                     }
+                                }
                             }
                         }
                         .onAppear {
@@ -129,21 +135,35 @@ private struct OutlineRowItem: View {
                     .fill(isHovering && item.pageIndex != nil ? Color.primary.opacity(colorScheme == .dark ? 0.075 : 0.055) : .clear))
                 .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
-        .buttonStyle(PressSinkButtonStyle())
+        .buttonStyle(PressSinkButtonStyle(fixedWidth: 200))
         .disabled(item.pageIndex == nil)
         .onAnimatedHover($isHovering, reduceMotion: reduceMotion)
     }
 }
 
-private struct PageThumbnailItem: View {
+private struct PageThumbnailTaskID: Hashable {
+    let pageIndex: Int
+    let revision: Int
+    let scaleBucket: Int
+}
+
+private struct PageThumbnailItem: View, Equatable {
     let pageIndex, pendingCount: Int
     let mediaHeight: CGFloat
+    let thumbnailRevision: Int
     @Environment(PDFDocumentManager.self) private var documentManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var thumbnail: NSImage?
     @State private var isHovering = false
 
-    private var renderScale: CGFloat { mediaHeight > 240 ? 0.45 : 0.32 }
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pageIndex == rhs.pageIndex
+            && lhs.pendingCount == rhs.pendingCount
+            && lhs.mediaHeight == rhs.mediaHeight
+            && lhs.thumbnailRevision == rhs.thumbnailRevision
+    }
+
+    private var renderScale: CGFloat { mediaHeight > 285 ? 0.44 : (mediaHeight > 210 ? 0.36 : 0.28) }
 
     var body: some View {
         let scale = renderScale
@@ -182,7 +202,7 @@ private struct PageThumbnailItem: View {
         }
         .padding(.vertical, 6).tag(pageIndex)
         .onAnimatedHover($isHovering, reduceMotion: reduceMotion)
-        .task(id: "\(pageIndex)-\(documentManager.thumbnailRevision(for: pageIndex))-\(Int((scale * 100).rounded()))") {
+        .task(id: PageThumbnailTaskID(pageIndex: pageIndex, revision: thumbnailRevision, scaleBucket: Int((scale * 100).rounded()))) {
             thumbnail = await documentManager.renderPageAsync(pageIndex: pageIndex, scale: scale)
         }
         .onDisappear { thumbnail = nil }

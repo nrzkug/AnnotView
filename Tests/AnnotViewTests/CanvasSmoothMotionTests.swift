@@ -50,6 +50,26 @@ struct CanvasSmoothMotionTests {
         return (view, doc)
     }
 
+    @Test @MainActor
+    func escapeCancelsAnnotationNavigationBeforePresentation() throws {
+        let (view, document) = try Self.makePDFView()
+        let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        view.reduceMotionOverride = false
+        let page = try #require(document.page(at: 8))
+        let note = Annotation(kind: .note, pageIndex: 8, bounds: CGRect(x: 150, y: 500, width: 20, height: 20))
+        var presented = false
+        view.center(annotation: note, on: page) { presented = true }
+        #expect(view.isViewportGlideActive)
+        #expect(view.handleAnnotationEscape(in: window))
+        view.stepViewportGlide(at: CACurrentMediaTime() + 5)
+        #expect(!view.isViewportGlideActive)
+        #expect(!presented)
+        #expect(!view.handleAnnotationEscape(in: window))
+    }
+
     // MARK: - Viewport Glide Math & Long-Distance Sanity
 
     @Test @MainActor
@@ -99,6 +119,45 @@ struct CanvasSmoothMotionTests {
 
         #expect(farPage.displaysAnnotations == false)
         view.cancelViewportGlide()
+    }
+
+    @Test @MainActor
+    func farJumpPastEagerLimitWithStickyNotesNeverCrashesInBackgroundExtraction() async throws {
+        let pageCount = PDFKitDocumentBuilder.eagerPreparePageLimit + 6
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("sticky-far-jump-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let rawData = Self.makeSyntheticPDFData(pageCount: pageCount) { idx in
+            "Page \(idx + 1) body text for background sticky note extraction safety."
+        }
+        try rawData.write(to: url)
+
+        let writer = SwiftPDFAnnotationWriter()
+        let farIndex = PDFKitDocumentBuilder.eagerPreparePageLimit + 4
+        try await writer.perform([
+            .createNote(
+                location: PDFPagePoint(pageIndex: farIndex, point: CGPoint(x: 120, y: 640)),
+                contents: "Sticky note on far page \(farIndex + 1)",
+                author: "Reviewer",
+                color: .yellow,
+                createdAt: Date()
+            )
+        ], in: url)
+
+        let doc = AnnotPDFDocument()
+        doc.fileURL = url
+        await doc.documentManager.open(url: url)
+        let wc = AnnotDocumentWindowController(document: doc)
+        let win = try #require(wc.window)
+        win.setFrame(NSRect(x: 0, y: 0, width: 1200, height: 800), display: true)
+        win.makeKeyAndOrderFront(nil)
+        defer { doc.close(); win.close() }
+
+        // Jumping past eagerPreparePageLimit triggers PDFKit's background textExtractionQueue
+        // to lazily load Sticky Note annotations and read PDFView.document off the main thread.
+        doc.documentManager.navigateToPage(farIndex)
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(doc.documentManager.selectedPageIndex == farIndex)
     }
 
     // MARK: - Interruptible Lens-Pull Viewport Glide

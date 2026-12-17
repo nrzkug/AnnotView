@@ -5,6 +5,7 @@ final class AnnotationInteractionController {
     private let onHoveredAnnotationChanged: @MainActor (UUID?) -> Void
     private let onTransientAnnotationChanged: @MainActor (UUID?) -> Void
     private let onTransientOpacityChanged: (@MainActor (CGFloat) -> Void)?
+    private var suppressedHoverID: UUID?
     private var hoverPresentationTask: Task<Void, Never>?
     private var transientHighlightTask: Task<Void, Never>?
 
@@ -44,9 +45,11 @@ final class AnnotationInteractionController {
         guard let annotation, let page else { clearHover(); return }
         if hoveredAnnotationID != annotation.id {
             hoverPresentationTask?.cancel()
+            suppressedHoverID = nil
             hoveredAnnotationID = annotation.id
         }
-        guard !(presentationContext != .none && presentedAnnotationID == annotation.id),
+        guard suppressedHoverID != annotation.id,
+              !(presentationContext != .none && presentedAnnotationID == annotation.id),
               AnnotationPresentationPolicy.action(for: annotation, request: .hover, context: presentationContext) != .ignore else { return }
 
         hoverPresentationTask?.cancel()
@@ -57,7 +60,12 @@ final class AnnotationInteractionController {
         }
     }
 
-    func clearHover() { hoveredAnnotationID = nil; hoverPresentationTask?.cancel() }
+    func suppressHoverUntilExit() {
+        suppressedHoverID = hoveredAnnotationID
+        cancelPendingHoverPresentation()
+    }
+
+    func clearHover() { suppressedHoverID = nil; hoveredAnnotationID = nil; hoverPresentationTask?.cancel() }
     func cancelPendingHoverPresentation() { hoverPresentationTask?.cancel() }
 
     private func clearTransient() {

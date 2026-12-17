@@ -23,6 +23,9 @@ struct AppearanceSettingsView: View {
             } footer: {
                 Text("Used as the author name when creating new annotations. Leave empty to use your macOS user name.")
             }
+            Section("Documents") {
+                Toggle("Reload automatically when the file changes", isOn: $settings.autoReloadChangedFiles)
+            }
         }
         .formStyle(.grouped)
         .padding(20)

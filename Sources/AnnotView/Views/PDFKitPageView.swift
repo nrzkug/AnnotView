@@ -22,6 +22,7 @@ struct PDFKitPageView: NSViewRepresentable {
         view.backgroundColor = .underPageBackgroundColor
         view.delegate = context.coordinator
         view.pageOverlayViewProvider = view
+        chromeState.pdfView = view
         configureCallbacks(on: view)
         context.coordinator.observe(view)
         return view
@@ -31,6 +32,9 @@ struct PDFKitPageView: NSViewRepresentable {
         let dm = documentManager, sc = searchController
         let insetChanged = view.topContentInset != chromeState.titleBarHeight
         let docChanged = view.document !== document
+        // Swapping in a freshly reloaded copy of the same file keeps zoom and scroll position (Skim-style).
+        let preservedViewport = docChanged && dm.documentURL != nil && view.displayedDocumentURL == dm.documentURL
+            ? view.captureViewport() : nil
         view.topContentInset = chromeState.titleBarHeight
 
         if docChanged {
@@ -39,18 +43,23 @@ struct PDFKitPageView: NSViewRepresentable {
             view.lastColoredSearchResultCount = 0
             view.lastAnnotationsRevision = nil
             view.document = document
+            view.displayedDocumentURL = dm.documentURL
+            view.disableDocumentAnalysis()
             view.autoScales = false
-            let fit = view.scaleFactorForSizeToFit
-            if fit.isFinite, fit > 0 { view.scaleFactor = fit }
+            if preservedViewport == nil {
+                let fit = view.scaleFactorForSizeToFit
+                if fit.isFinite, fit > 0 { view.scaleFactor = fit }
+            }
         }
         view.updateOverlayAnnotations(dm.annotationsByPage, revision: dm.annotationsRevision)
         view.observeDocumentScrolling()
         if insetChanged || docChanged { view.applyReaderContentInsets() }
+        if let preservedViewport { view.restoreViewport(preservedViewport) }
 
         let handledSearch = syncSearch(on: view, sc: sc)
         view.selectedAnnotationID = dm.selectedAnnotationID
+        view.showsSelectionToolbar = chromeState.showsSelectionToolbar
         view.annotationTool = chromeState.annotationTool
-        configureCallbacks(on: view)
 
         if view.lastZoomRequestID != dm.zoomRequestID {
             view.lastZoomRequestID = dm.zoomRequestID
@@ -78,7 +87,11 @@ struct PDFKitPageView: NSViewRepresentable {
         let explicitPageNav = view.lastPageNavigationID != dm.pageNavigationID
         if explicitPageNav { view.lastPageNavigationID = dm.pageNavigationID }
         let needsJump = docChanged || explicitPageNav || context.coordinator.lastObservedPageIndex != dm.selectedPageIndex
-        if !handledAnnotation, !handledSearch, needsJump, let page = document.page(at: dm.selectedPageIndex) {
+        if preservedViewport != nil, !handledAnnotation, !handledSearch {
+            // Viewport already restored; just mark the reloaded page as observed so no jump is triggered.
+            context.coordinator.beginProgrammaticNavigation(to: dm.selectedPageIndex)
+            context.coordinator.finishProgrammaticNavigation()
+        } else if !handledAnnotation, !handledSearch, needsJump, let page = document.page(at: dm.selectedPageIndex) {
             context.coordinator.beginProgrammaticNavigation(to: dm.selectedPageIndex)
             if docChanged {
                 view.go(to: PDFDestination(page: page, at: CGPoint(x: 0, y: page.bounds(for: view.displayBox).maxY)))
@@ -132,15 +145,28 @@ struct PDFKitPageView: NSViewRepresentable {
         view.onSelectAnnotationRequest = { dm.selectAnnotation($0) }
         view.onDeselectAnnotationRequest = { dm.deselectAnnotation() }
         view.onCreateMarkupRequest = { kind, sel in Task { await dm.createMarkup(kind: kind, selection: sel) } }
-        view.onCreateNoteRequest = { loc in Task { if let a = await dm.createNote(at: loc) { dm.edit(annotation: a) } } }
-        view.onCreateInsertTextRequest = { loc in Task { if let a = await dm.createCaret(at: loc) { dm.edit(annotation: a) } } }
+        view.onCommentSelection = { [weak view] selection in
+            // A multi-page selection produces one highlight per page. Edit the first one.
+            view?.createAndEdit(navigateIfOffscreen: { dm.edit(annotation: $0, newlyCreated: true) }) {
+                await dm.createMarkup(kind: .highlight, selection: selection)
+            }
+        }
+        view.onCreateNoteRequest = { [weak view] loc in
+            view?.createAndEdit { await dm.createNote(at: loc) }
+        }
+        view.onCreateInsertTextRequest = { [weak view] loc in
+            view?.createAndEdit { await dm.createCaret(at: loc) }
+        }
         view.onUpdateAnnotation = { await dm.updateAnnotation($0, contents: $1) }
+        view.onUpdateNewAnnotation = { await dm.updateAnnotation($0, contents: $1, coalesceWithCreation: true) }
         view.onUpdateStatus = { await dm.updateStatus(of: $0, to: $1) }
         view.onMoveAnnotationRequest = { a, rect in Task { await dm.move(a, to: rect) } }
         view.onDeleteAnnotation = { a in
             guard await AnnotationDeleteConfirmation.confirm(count: 1, from: NSApp.keyWindow ?? NSApp.mainWindow) else { return false }
             return await dm.deleteAnnotation(a)
         }
+        view.onDiscardCreatedAnnotation = { await dm.discardCreatedAnnotation($0) }
+        dm.isAnnotationEditorActive = { [weak view] in view?.blocksDocumentReload ?? false }
     }
 
     @MainActor
@@ -181,10 +207,14 @@ struct PDFKitPageView: NSViewRepresentable {
                 self.clearPendingNavigation()
                 self.syncObservedPage(from: view)
             }
+            view.onWheelScrollSettled = { [weak self, weak view] in
+                guard let self, let view, !view.isViewportGlideActive, self.pendingPageIndex == nil else { return }
+                self.syncObservedPage(from: view)
+            }
             observer = NotificationCenter.default.addObserver(forName: .PDFViewPageChanged, object: view, queue: nil) { [weak self, weak view] _ in
-                if Thread.isMainThread, MainActor.assumeIsolated({ view?.isViewportGlideActive ?? false }) { return }
+                if Thread.isMainThread, MainActor.assumeIsolated({ (view?.isViewportGlideActive ?? false) || (view?.isWheelScrollActive ?? false) }) { return }
                 Task { @MainActor [weak self, weak view] in
-                    guard let self, let view, !view.isViewportGlideActive else { return }
+                    guard let self, let view, !view.isViewportGlideActive, !view.isWheelScrollActive else { return }
                     if let pending = self.pendingPageIndex {
                         if view.currentPage.flatMap({ view.document?.validPageIndex(for: $0) }) == pending { self.clearPendingNavigation() }
                         return

@@ -14,6 +14,24 @@ I built AnnotView for my own workflow: my advisor reviews papers in Adobe Acroba
 - Creates and edits Acrobat-compatible highlights, underlines, strikethroughs, sticky notes, and insert-text markers.
 - Supports Acrobat review states: Accepted, Rejected, Cancelled, and Completed.
 
+## Annotation shortcuts
+
+Drag to select text with the Select tool. The floating toolbar offers copy, highlight, underline, strikethrough, and highlight with a comment. Press Esc to hide it while keeping the selection. To turn it off, uncheck **Annotate → Show Toolbar on Text Selection**. Double-click an existing annotation to edit its comment.
+
+| Key | Action |
+| --- | --- |
+| V / I / N | Select, insert text, or place a sticky note |
+| S | Place a sticky note (also N) |
+| ⇧U | Cycle through highlight, underline, and strikethrough when no text is selected |
+| H / U / X | Highlight, underline, or strike through |
+| ⇧⌘M | Highlight selected text and start a comment |
+| Return | Edit the selected annotation |
+| ⌘Return | Save the comment |
+| Esc | Cancel editing, close the preview, or leave the tool, one step at a time |
+| ⌘[ / ⌘] | Go to the previous or next pending annotation |
+
+With text selected, H, U, and X apply once and keep the current tool. Without a selection they switch tools. Letter shortcuts pause while you type in a search field or comment. For a selection spanning multiple pages, ⇧⌘M highlights each page and opens the comment on the first highlight.
+
 ## Requirements
 
 - macOS 26 or later

@@ -8,6 +8,7 @@ final class DisplayLinkDriver: NSObject {
     private var displayLink: CADisplayLink?
     private var fallbackTimer: Timer?
     private var handler: (@MainActor (CFTimeInterval) -> Void)?
+    private(set) var lastFrameDuration: CFTimeInterval = 1.0 / 60.0
 
     var isActive: Bool { displayLink != nil || fallbackTimer != nil }
 
@@ -35,18 +36,28 @@ final class DisplayLinkDriver: NSObject {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
+        if link.duration > 0 { lastFrameDuration = link.duration }
         handler?(link.targetTimestamp > 0 ? link.targetTimestamp : CACurrentMediaTime())
     }
 }
 
-/// Per-page annotation overlay with a separate lightweight interaction layer for 120Hz hover/selection fades.
+/// Per-page annotation overlay with GPU-composited `CAShapeLayer` interaction highlights
+/// so hover, selection, and transient fades never trigger CPU redraws or full-page bitmap uploads.
 final class AnnotationPageOverlayView: NSView {
+    private enum LayerRole: Hashable { case selection, hover, transient }
+    private struct LayerKey: Hashable { let role: LayerRole; let id: UUID }
+
     weak var pdfView: AnnotationPDFView?
     weak var page: PDFPage?
     let pageIndex: Int
     private var annotationIDs: Set<UUID>
+    private var annotationsByID: [UUID: Annotation]
     private(set) var displayInvalidationCount = 0
     private let interactionOverlayView = AnnotationInteractionOverlayView()
+    private var interactionShapeLayers: [LayerKey: CAShapeLayer] = [:]
+    private var lastLayerTransform: CGAffineTransform?
+    private var lastLayerBounds: CGRect = .zero
+    private var lastLayerScaleFactor: CGFloat = 0
     private var hoverFades: [UUID: AsymmetricFade] = [:]
     private var selectionFades: [UUID: AsymmetricFade] = [:]
     private let fadeDriver = DisplayLinkDriver()
@@ -58,7 +69,8 @@ final class AnnotationPageOverlayView: NSView {
     var hoveredAnnotationID: UUID? {
         didSet {
             guard oldValue != hoveredAnnotationID, containsAnnotation(oldValue) || containsAnnotation(hoveredAnnotationID) else { return }
-            updateFadeTargets(in: &hoverFades, previousID: oldValue, nextID: hoveredAnnotationID)
+            let dirty = updateFadeTargets(in: &hoverFades, previousID: oldValue, nextID: hoveredAnnotationID)
+            if !dirty.isEmpty { markInteractionNeedsDisplay(for: dirty) }
             syncFadeDriver()
         }
     }
@@ -66,7 +78,8 @@ final class AnnotationPageOverlayView: NSView {
     var selectedAnnotationID: UUID? {
         didSet {
             guard oldValue != selectedAnnotationID, containsAnnotation(oldValue) || containsAnnotation(selectedAnnotationID) else { return }
-            updateFadeTargets(in: &selectionFades, previousID: oldValue, nextID: selectedAnnotationID)
+            let dirty = updateFadeTargets(in: &selectionFades, previousID: oldValue, nextID: selectedAnnotationID)
+            if !dirty.isEmpty { markInteractionNeedsDisplay(for: dirty) }
             syncFadeDriver()
         }
     }
@@ -88,13 +101,21 @@ final class AnnotationPageOverlayView: NSView {
     var annotations: [Annotation] {
         didSet {
             guard oldValue != annotations else { return }
+            let visuallyChanged = !Annotation.visuallyEqual(oldValue, annotations)
             annotationIDs = Set(annotations.map(\.id))
+            annotationsByID = Dictionary(annotations.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             hoverFades = hoverFades.filter { annotationIDs.contains($0.key) }
             selectionFades = selectionFades.filter { annotationIDs.contains($0.key) }
             if !hasMovingFades { fadeDriver.stop() }
-            displayInvalidationCount &+= 1
-            needsDisplay = true
-            interactionOverlayView.needsDisplay = true
+            if visuallyChanged {
+                isHidden = annotations.isEmpty
+                if annotations.isEmpty { layer?.contents = nil }
+                displayInvalidationCount &+= 1
+                needsDisplay = true
+                syncInteractionLayers(forceRebuildPaths: true)
+            } else if !interactionShapeLayers.isEmpty || !hoverFades.isEmpty || !selectionFades.isEmpty || transientAnnotationID != nil {
+                syncInteractionLayers(forceRebuildPaths: false)
+            }
         }
     }
 
@@ -104,6 +125,7 @@ final class AnnotationPageOverlayView: NSView {
     ) {
         self.pdfView = pdfView; self.page = page; self.pageIndex = pageIndex
         self.annotations = annotations; self.annotationIDs = Set(annotations.map(\.id))
+        self.annotationsByID = Dictionary(annotations.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         self.hoveredAnnotationID = hoveredAnnotationID; self.transientAnnotationID = transientAnnotationID
         self.selectedAnnotationID = selectedAnnotationID; self.transientHighlightAlpha = transientHighlightAlpha
         super.init(frame: .zero)
@@ -111,8 +133,9 @@ final class AnnotationPageOverlayView: NSView {
         if let id = hoveredAnnotationID, annotationIDs.contains(id) { hoverFades[id] = AsymmetricFade(initial: 1, now: now) }
         if let id = selectedAnnotationID, annotationIDs.contains(id) { selectionFades[id] = AsymmetricFade(initial: 1, now: now) }
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.backgroundColor = NSColor.clear.cgColor
-        interactionOverlayView.owner = self
+        isHidden = annotations.isEmpty
         interactionOverlayView.autoresizingMask = [.width, .height]
         interactionOverlayView.frame = bounds
         addSubview(interactionOverlayView)
@@ -129,9 +152,16 @@ final class AnnotationPageOverlayView: NSView {
         super.viewWillMove(toWindow: newWindow)
     }
 
+    override func layout() {
+        super.layout()
+        if !interactionShapeLayers.isEmpty || !hoverFades.isEmpty || !selectionFades.isEmpty || transientAnnotationID != nil {
+            syncInteractionLayers(forceRebuildPaths: false)
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    private func updateFadeTargets(in fades: inout [UUID: AsymmetricFade], previousID: UUID?, nextID: UUID?) {
+    private func updateFadeTargets(in fades: inout [UUID: AsymmetricFade], previousID: UUID?, nextID: UUID?) -> [UUID] {
         let now = CACurrentMediaTime(), animate = shouldAnimateFades
         var dirty: [UUID] = []
         if let prev = previousID, containsAnnotation(prev) {
@@ -146,7 +176,7 @@ final class AnnotationPageOverlayView: NSView {
             fades[next] = fade
             dirty.append(next)
         }
-        if !dirty.isEmpty { markInteractionNeedsDisplay(for: dirty) }
+        return dirty
     }
 
     private func syncFadeDriver() {
@@ -178,15 +208,91 @@ final class AnnotationPageOverlayView: NSView {
     }
 
     private func markInteractionNeedsDisplay(for ids: [UUID]) {
+        _ = ids
         displayInvalidationCount &+= 1
-        guard let transform = pageToOverlayTransform() else { interactionOverlayView.needsDisplay = true; return }
-        let idSet = Set(ids)
-        let dirty = annotations.reduce(CGRect.null) { acc, a in
-            guard idSet.contains(a.id) else { return acc }
-            return acc.union(AnnotationOverlayRenderer.visualBounds(for: a).insetBy(dx: -4, dy: -4).applying(transform))
+        syncInteractionLayers(forceRebuildPaths: false)
+    }
+
+    private func syncInteractionLayers(forceRebuildPaths: Bool) {
+        guard let hostLayer = interactionOverlayView.layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        var desired: [(LayerKey, Annotation, Bool, Float)] = []
+        let hoverStrong = hoveredAnnotationID.flatMap { hoverFades[$0]?.value ?? 0 } ?? 0 > 0.5
+        for (id, fade) in selectionFades where fade.value > 0.001 {
+            if let a = annotationsByID[id] { desired.append((.init(role: .selection, id: id), a, true, Float(min(max(fade.value, 0), 1)))) }
         }
-        if dirty.isNull || dirty.isEmpty { interactionOverlayView.needsDisplay = true }
-        else { interactionOverlayView.setNeedsDisplay(dirty.insetBy(dx: -4, dy: -4)) }
+        for (id, fade) in hoverFades where fade.value > 0.001 {
+            if let a = annotationsByID[id] { desired.append((.init(role: .hover, id: id), a, false, Float(min(max(fade.value, 0), 1)))) }
+        }
+        if !hoverStrong, transientHighlightAlpha > 0.001, let tid = transientAnnotationID, hoverFades[tid] == nil,
+           let a = annotationsByID[tid] {
+            desired.append((.init(role: .transient, id: tid), a, false, Float(min(max(transientHighlightAlpha, 0), 1))))
+        }
+
+        if desired.isEmpty {
+            if !interactionShapeLayers.isEmpty {
+                interactionShapeLayers.values.forEach { $0.removeFromSuperlayer() }
+                interactionShapeLayers.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+
+        // Fast path for steady-state 120Hz opacity fades when layout/zoom & active keys are unchanged.
+        let currentScale = pdfView?.scaleFactor ?? 0
+        if !forceRebuildPaths, lastLayerTransform != nil,
+           bounds == lastLayerBounds, currentScale == lastLayerScaleFactor,
+           desired.count == interactionShapeLayers.count {
+            var allMatched = true
+            for (key, _, _, _) in desired where interactionShapeLayers[key] == nil {
+                allMatched = false; break
+            }
+            if allMatched {
+                for (key, _, _, opacity) in desired {
+                    interactionShapeLayers[key]?.opacity = opacity
+                }
+                return
+            }
+        }
+
+        guard let transform = pageToOverlayTransform() else { return }
+        let transformChanged = forceRebuildPaths || lastLayerTransform != transform
+        lastLayerTransform = transform
+        lastLayerBounds = bounds
+        lastLayerScaleFactor = currentScale
+
+        var activeKeys = Set<LayerKey>(minimumCapacity: desired.count)
+        let backingScale = window?.backingScaleFactor ?? 2.0
+        for (key, annotation, isSelection, opacity) in desired {
+            activeKeys.insert(key)
+            let layer: CAShapeLayer
+            let needsGeometry: Bool
+            if let existing = interactionShapeLayers[key] {
+                layer = existing
+                needsGeometry = transformChanged
+            } else {
+                let created = CAShapeLayer()
+                created.lineJoin = .round
+                created.contentsScale = backingScale
+                hostLayer.addSublayer(created)
+                interactionShapeLayers[key] = created
+                layer = created
+                needsGeometry = true
+            }
+            if needsGeometry, let style = AnnotationOverlayRenderer.outlineStyle(for: annotation, isSelection: isSelection, transform: transform) {
+                layer.path = style.path
+                layer.strokeColor = style.strokeColor
+                layer.fillColor = style.fillColor
+                layer.lineWidth = style.lineWidth
+            }
+            layer.opacity = opacity
+        }
+
+        for key in Array(interactionShapeLayers.keys) where !activeKeys.contains(key) {
+            interactionShapeLayers.removeValue(forKey: key)?.removeFromSuperlayer()
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -196,33 +302,7 @@ final class AnnotationPageOverlayView: NSView {
         let pageDirty: CGRect? = abs(det) > 1e-9 ? dirtyRect.applying(t.inverted()).insetBy(dx: -4, dy: -4) : nil
         ctx.saveGState()
         ctx.concatenate(t)
-        AnnotationOverlayRenderer.draw(annotations, context: ctx, dirtyRect: pageDirty)
-        ctx.restoreGState()
-    }
-
-    fileprivate func drawInteractionLayer() {
-        guard !annotations.isEmpty else { return }
-        let sels = selectionFades.filter { $0.value.value > 0.001 && annotationIDs.contains($0.key) }
-        let hovs = hoverFades.filter { $0.value.value > 0.001 && annotationIDs.contains($0.key) }
-        let hoverStrong = hoveredAnnotationID.flatMap { hovs[$0]?.value ?? 0 } ?? 0 > 0.5
-        let showTransient = !hoverStrong && transientHighlightAlpha > 0.001 && containsAnnotation(transientAnnotationID)
-        guard !sels.isEmpty || !hovs.isEmpty || showTransient,
-              let ctx = NSGraphicsContext.current?.cgContext, let t = pageToOverlayTransform() else { return }
-
-        ctx.saveGState()
-        ctx.concatenate(t)
-        func drawFaded(_ id: UUID, alpha: CGFloat, _ draw: (Annotation, CGContext) -> Void) {
-            guard let a = annotations.last(where: { $0.id == id }) else { return }
-            ctx.saveGState()
-            ctx.setAlpha(min(max(alpha, 0), 1))
-            draw(a, ctx)
-            ctx.restoreGState()
-        }
-        for (id, f) in sels { drawFaded(id, alpha: CGFloat(f.value), AnnotationOverlayRenderer.drawSelection) }
-        for (id, f) in hovs { drawFaded(id, alpha: CGFloat(f.value), AnnotationOverlayRenderer.drawHover) }
-        if showTransient, let tid = transientAnnotationID, hovs[tid] == nil {
-            drawFaded(tid, alpha: transientHighlightAlpha, AnnotationOverlayRenderer.drawHover)
-        }
+        AnnotationOverlayRenderer.draw(annotations, context: ctx, dirtyRect: pageDirty, isTransparentOverlay: true)
         ctx.restoreGState()
     }
 
@@ -237,10 +317,14 @@ final class AnnotationPageOverlayView: NSView {
     }
 }
 
+/// Pure layer-backed host for GPU `CAShapeLayer` highlights (no `draw(_:)` = zero full-page backing store).
 private final class AnnotationInteractionOverlayView: NSView {
-    weak var owner: AnnotationPageOverlayView?
-    override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true; layer?.backgroundColor = NSColor.clear.cgColor }
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func draw(_ dirtyRect: NSRect) { super.draw(dirtyRect); owner?.drawInteractionLayer() }
 }

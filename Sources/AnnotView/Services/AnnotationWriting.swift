@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 enum AnnotationTool: String, CaseIterable, Sendable {
-    case selection, insertText, highlight, underline, strikeout, note
+    case selection, note, highlight, underline, strikeout, insertText
 
     var markupKind: Annotation.Kind? {
         switch self {
@@ -21,6 +21,14 @@ extension Notification.Name {
 struct PDFMarkupQuad: Equatable, Sendable {
     let topLeft, topRight, bottomLeft, bottomRight: CGPoint
     var points: [CGPoint] { [topLeft, topRight, bottomLeft, bottomRight] }
+
+    // Acrobat places the stroke three sevenths of the way up each side.
+    static let strikeoutFraction: CGFloat = 3.0 / 7.0
+
+    static func strikeoutPoint(bottom: CGPoint, top: CGPoint) -> CGPoint {
+        CGPoint(x: bottom.x + (top.x - bottom.x) * strikeoutFraction,
+                y: bottom.y + (top.y - bottom.y) * strikeoutFraction)
+    }
 }
 
 struct PDFMarkupPageSelection: Equatable, Sendable {
@@ -43,6 +51,7 @@ enum AnnotationMutation: Sendable {
     case createMarkup(kind: Annotation.Kind, selection: PDFMarkupSelection, contents: String, author: String, color: Annotation.Color, createdAt: Date)
     case createNote(location: PDFPagePoint, contents: String, author: String, color: Annotation.Color, createdAt: Date)
     case createCaret(location: PDFPagePoint, contents: String, author: String, color: Annotation.Color, createdAt: Date)
+    case createInk(pageIndex: Int, strokes: [[CGPoint]], strokeWidth: CGFloat, contents: String, author: String, color: Annotation.Color, createdAt: Date)
     case update(sourceID: String, contents: String, author: String, color: Annotation.Color?, modifiedAt: Date)
     case move(sourceID: String, rect: CGRect, modifiedAt: Date)
     case delete(sourceID: String)

@@ -81,6 +81,13 @@ private let readerColorPresets: [(name: String, color: Annotation.Color)] = [
     ("Blue", .init(red: 0, green: 0.478, blue: 1, alpha: 1)),
 ]
 
+@MainActor
+private enum ReaderToolbarImageCache {
+    static let filterIcon: NSImage? = NSImage.bundleTemplateIcon("list-filter", size: NSSize(width: 18, height: 18))
+    static var presetSwatches: [NSImage] = []
+    static var buttonSwatches: [Annotation.Color: NSImage] = [:]
+}
+
 final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View, Tools: View>:
     NSSplitViewController, NSToolbarDelegate {
     private typealias ToolbarID = ReaderToolbarID
@@ -108,6 +115,9 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
     private var animatingTargetCollapsed: [ObjectIdentifier: Bool] = [:]
     private var collapseTokens: [ObjectIdentifier: Int] = [:]
     private var desiredSidebarCollapsed, desiredInspectorCollapsed: Bool
+    private var colorMenuBuilt = false
+    private var lastColorToolbarColor: Annotation.Color?
+    private var filterMenuBuilt = false
     private var isSyncing = false, isSyncingToolbar = false, isApplyingInitialWidths = false
     private var didInstallChrome = false, didSetInitialWidths = false, didAutoCollapseNarrow = false
     private var reportedChromeHeight: CGFloat?
@@ -189,14 +199,19 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
             refreshColorToolbarItem()
         }
         let nextSide = !sidebarVisible, nextInsp = !inspectorVisible
-        let filterChanged = self.statusFilter != statusFilter || self.hasAnnotations != hasAnnotations
+        let inspectorToolbarChanged = self.hasAnnotations != hasAnnotations
             || desiredInspectorCollapsed != nextInsp || inspectorItem.isCollapsed != nextInsp
+        let filterSelectionChanged = self.statusFilter != statusFilter
         (self.statusFilter, self.hasAnnotations, desiredSidebarCollapsed, desiredInspectorCollapsed) = (statusFilter, hasAnnotations, nextSide, nextInsp)
         isSyncing = true
         setCollapsed(nextSide, for: sidebarItem)
         setCollapsed(nextInsp, for: inspectorItem)
         isSyncing = false
-        if filterChanged { refreshFilterToolbarItem() }
+        if inspectorToolbarChanged {
+            refreshFilterToolbarItem(syncToolbar: true)
+        } else if filterSelectionChanged {
+            refreshFilterToolbarItem(syncToolbar: filterToolbarItem == nil && !desiredInspectorCollapsed && hasAnnotations)
+        }
     }
 
     func flushPendingWidthPersistence() { widthPersister.flush() }
@@ -264,7 +279,7 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
         guard let window = view.window else { return }
         if !didInstallChrome {
             didInstallChrome = true
-            let toolbar = NSToolbar(identifier: "annotview.reader")
+            let toolbar = NSToolbar(identifier: "annotview.reader.\(UUID().uuidString)")
             toolbar.delegate = self; toolbar.displayMode = .iconOnly; toolbar.allowsUserCustomization = false
             window.toolbarStyle = .unified; window.toolbar = toolbar
             syncInspectorToolbarItems()
@@ -302,20 +317,22 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
             DispatchQueue.main.async { [weak self] in if self?.view.window != nil { self?.onChromeHeightChange(height) } }
         }
         let width = splitView.bounds.width
-        if width > 0 && width < 860, !desiredSidebarCollapsed, !desiredInspectorCollapsed, !didAutoCollapseNarrow {
-            didAutoCollapseNarrow = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.view.window != nil, self.splitView.bounds.width < 860,
-                      !self.desiredSidebarCollapsed, !self.desiredInspectorCollapsed else { return }
-                self.onSidebarChange(false)
+        if animatingTargetCollapsed.isEmpty {
+            if width > 0 && width < 860, !desiredSidebarCollapsed, !desiredInspectorCollapsed, !didAutoCollapseNarrow {
+                didAutoCollapseNarrow = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.view.window != nil, self.splitView.bounds.width < 860,
+                          !self.desiredSidebarCollapsed, !self.desiredInspectorCollapsed else { return }
+                    self.onSidebarChange(false)
+                }
+            } else if width >= 900 {
+                didAutoCollapseNarrow = false
             }
-        } else if width >= 900 {
-            didAutoCollapseNarrow = false
         }
     }
 
     override func splitViewDidResizeSubviews(_ notification: Notification) {
-        guard view.window != nil, !isApplyingInitialWidths, splitView.arrangedSubviews.count == 3 else { return }
+        guard view.window != nil, !isApplyingInitialWidths, animatingTargetCollapsed.isEmpty, splitView.arrangedSubviews.count == 3 else { return }
         let sideW = (!sidebarItem.isCollapsed && !collapsingItemIDs.contains(ObjectIdentifier(sidebarItem))) ? Double(sidebarHost.view.frame.width) : nil
         let inspW = (!inspectorItem.isCollapsed && !collapsingItemIDs.contains(ObjectIdentifier(inspectorItem))) ? Double(inspectorHost.view.frame.width) : nil
         widthPersister.record(sidebarWidth: sideW, inspectorWidth: inspW)
@@ -346,8 +363,8 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
             let item = NSMenuToolbarItem(itemIdentifier: id)
             item.isBordered = true; item.showsIndicator = false
             item.label = id == ToolbarID.toolColor ? "Annotation Color" : "Filter Annotations"
-            if id == ToolbarID.toolColor { colorToolbarItem = item; refreshColorToolbarItem() }
-            else { filterToolbarItem = item; configureFilterToolbarItem(item) }
+            if id == ToolbarID.toolColor { colorToolbarItem = item; colorMenuBuilt = false; lastColorToolbarColor = nil; refreshColorToolbarItem() }
+            else { filterToolbarItem = item; filterMenuBuilt = false; configureFilterToolbarItem(item) }
             return item
         }
         let item = NSToolbarItem(itemIdentifier: id)
@@ -371,61 +388,109 @@ final class ReaderSplitViewController<Sidebar: View, Main: View, Inspector: View
 
     private func refreshColorToolbarItem() {
         guard let item = colorToolbarItem else { return }
-        guard let kind = annotationTool.annotationKind else { item.isHidden = true; return }
-        item.isHidden = false
+        guard let kind = annotationTool.annotationKind else {
+            if !item.isHidden { item.isHidden = true }
+            return
+        }
+        if item.isHidden { item.isHidden = false }
         let current = AnnotationColorMemory.shared.color(for: kind)
-        item.image = Self.swatchImage(for: current, diameter: 14)
-        item.toolTip = "Choose \(annotationTool.label.lowercased()) color"
-        let menu = NSMenu(); menu.autoenablesItems = false
+        let opaqueKey = Annotation.Color(red: current.red, green: current.green, blue: current.blue, alpha: 1)
+        if lastColorToolbarColor != opaqueKey || item.image == nil {
+            lastColorToolbarColor = opaqueKey
+            if let cached = ReaderToolbarImageCache.buttonSwatches[opaqueKey] {
+                item.image = cached
+            } else {
+                let img = Self.swatchImage(for: opaqueKey, diameter: 14)
+                ReaderToolbarImageCache.buttonSwatches[opaqueKey] = img
+                item.image = img
+            }
+        }
+        let nextToolTip = "Choose \(annotationTool.label.lowercased()) color"
+        if item.toolTip != nextToolTip { item.toolTip = nextToolTip }
         colorMenuTarget.handler = { sender in
             guard let c = (sender as? NSMenuItem)?.representedObject as? Annotation.Color else { return }
             AnnotationColorMemory.shared.set(.init(red: c.red, green: c.green, blue: c.blue, alpha: kind == .highlight ? 0.4 : 1), for: kind)
         }
-        for preset in readerColorPresets {
-            let mi = NSMenuItem(title: preset.name, action: #selector(ClosureActionTarget.fire(_:)), keyEquivalent: "")
-            mi.target = colorMenuTarget; mi.representedObject = preset.color
-            mi.image = Self.swatchImage(for: preset.color, diameter: 12)
-            let matches = abs(current.red - preset.color.red) < 0.02 && abs(current.green - preset.color.green) < 0.02 && abs(current.blue - preset.color.blue) < 0.02
-            mi.state = matches ? .on : .off
-            menu.addItem(mi)
+        if !colorMenuBuilt || item.menu.items.count != readerColorPresets.count {
+            if ReaderToolbarImageCache.presetSwatches.count != readerColorPresets.count {
+                ReaderToolbarImageCache.presetSwatches = readerColorPresets.map { Self.swatchImage(for: $0.color, diameter: 12) }
+            }
+            let menu = NSMenu(); menu.autoenablesItems = false
+            for (idx, preset) in readerColorPresets.enumerated() {
+                let mi = NSMenuItem(title: preset.name, action: #selector(ClosureActionTarget.fire(_:)), keyEquivalent: "")
+                mi.target = colorMenuTarget; mi.representedObject = preset.color
+                mi.image = ReaderToolbarImageCache.presetSwatches[idx]
+                let matches = abs(current.red - preset.color.red) < 0.02 && abs(current.green - preset.color.green) < 0.02 && abs(current.blue - preset.color.blue) < 0.02
+                mi.state = matches ? .on : .off
+                menu.addItem(mi)
+            }
+            item.menu = menu
+            colorMenuBuilt = true
+        } else {
+            for (mi, preset) in zip(item.menu.items, readerColorPresets) {
+                let matches = abs(current.red - preset.color.red) < 0.02 && abs(current.green - preset.color.green) < 0.02 && abs(current.blue - preset.color.blue) < 0.02
+                let desired: NSControl.StateValue = matches ? .on : .off
+                if mi.state != desired { mi.state = desired }
+            }
         }
-        item.menu = menu
     }
 
-    private func refreshFilterToolbarItem() {
-        syncInspectorToolbarItems()
+    private func refreshFilterToolbarItem(syncToolbar: Bool = true) {
+        if syncToolbar { syncInspectorToolbarItems() }
         if let item = filterToolbarItem { configureFilterToolbarItem(item) }
     }
 
     private func configureFilterToolbarItem(_ item: NSMenuToolbarItem) {
         let hide = desiredInspectorCollapsed || !hasAnnotations
-        item.isHidden = hide
+        if item.isHidden != hide { item.isHidden = hide }
         guard !hide else { return }
-        item.image = NSImage.bundleTemplateIcon("list-filter", size: NSSize(width: 18, height: 18))
-        item.toolTip = "Filter annotations by status (\(statusFilter?.displayName ?? "All Statuses"))"
+        if item.image == nil { item.image = ReaderToolbarImageCache.filterIcon }
+        let nextToolTip = "Filter annotations by status (\(statusFilter?.displayName ?? "All Statuses"))"
+        if item.toolTip != nextToolTip { item.toolTip = nextToolTip }
         filterMenuTarget.onSelect = { [weak self] in self?.onStatusFilterChange($0) }
-        item.menu = AnnotationStatusMenu.make(selection: statusFilter, includeAll: true, target: filterMenuTarget)
+        let expectedCount = 2 + Annotation.Status.selectableCases.count
+        if filterMenuBuilt, item.menu.items.count == expectedCount {
+            AnnotationStatusMenu.updateSelection(statusFilter, in: item.menu)
+        } else {
+            item.menu = AnnotationStatusMenu.make(selection: statusFilter, includeAll: true, target: filterMenuTarget)
+            filterMenuBuilt = true
+        }
     }
 
     private func syncInspectorToolbarItems() {
         guard !isSyncingToolbar, let toolbar = view.window?.toolbar else { return }
         isSyncingToolbar = true; defer { isSyncingToolbar = false }
         let desired = toolbarDefaultItemIdentifiers(toolbar)
-        let managed: Set<NSToolbarItem.Identifier> = [.inspectorTrackingSeparator, ToolbarID.filter]
+        if toolbar.items.map(\.itemIdentifier) == desired { return }
 
-        // Remove inspector-managed items and any trailing flexibleSpace after the separator when collapsing
-        for idx in toolbar.items.indices.reversed() {
-            let id = toolbar.items[idx].itemIdentifier
-            let isInspectorFlex = id == .flexibleSpace && idx > 0 && toolbar.items[idx - 1].itemIdentifier == .inspectorTrackingSeparator
-            if (managed.contains(id) && !desired.contains(id)) || (desiredInspectorCollapsed && isInspectorFlex) {
-                toolbar.removeItem(at: idx)
-                if id == ToolbarID.filter { filterToolbarItem = nil; filterMenuTarget.onSelect = nil }
+        // Keep existing items already matching `desired` in order so stable toolbar controls
+        // are never torn down, and remove every extraneous or out-of-order item first so
+        // `insertItem` can never collide with an existing non-repeatable identifier.
+        var keptIndices = Set<Int>()
+        var searchStart = 0
+        for id in desired {
+            if let match = toolbar.items[searchStart...].firstIndex(where: { $0.itemIdentifier == id }) {
+                keptIndices.insert(match)
+                searchStart = match + 1
             }
         }
-        // Insert any missing desired items at their target position
-        for (idx, id) in desired.enumerated() where idx < toolbar.items.count ? toolbar.items[idx].itemIdentifier != id : true {
-            if id == .flexibleSpace && idx < toolbar.items.count && toolbar.items[idx].itemIdentifier == .flexibleSpace { continue }
-            toolbar.insertItem(withItemIdentifier: id, at: min(idx, toolbar.items.count))
+        for idx in toolbar.items.indices.reversed() where !keptIndices.contains(idx) {
+            let id = toolbar.items[idx].itemIdentifier
+            toolbar.removeItem(at: idx)
+            if id == ToolbarID.filter { filterToolbarItem = nil; filterMenuBuilt = false; filterMenuTarget.onSelect = nil }
+            else if id == ToolbarID.toolColor { colorToolbarItem = nil; colorMenuBuilt = false; lastColorToolbarColor = nil }
+        }
+        var currentIdx = 0
+        for id in desired {
+            if currentIdx < toolbar.items.count, toolbar.items[currentIdx].itemIdentifier == id {
+                currentIdx += 1
+                continue
+            }
+            let isRepeatable = id == .flexibleSpace || id == .space
+            if !isRepeatable, toolbar.items.contains(where: { $0.itemIdentifier == id }) { continue }
+            let beforeCount = toolbar.items.count
+            toolbar.insertItem(withItemIdentifier: id, at: min(currentIdx, beforeCount))
+            if toolbar.items.count > beforeCount { currentIdx += 1 }
         }
     }
 

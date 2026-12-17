@@ -109,6 +109,24 @@ actor SwiftPDFAnnotationWriter: AnnotationWriting, AnnotationStatusUpdating {
                 session: &s
             )
 
+        case let .createInk(pageIndex, strokes, strokeWidth, contents, author, color, createdAt):
+            let validStrokes = strokes.filter { !$0.isEmpty }
+            guard !validStrokes.isEmpty, let rect = Annotation.computeInkBounds(validStrokes, strokeWidth: strokeWidth) else {
+                throw WriterError.emptySelection
+            }
+            let width = max(0.5, strokeWidth)
+            let inkList: [PDFObject] = validStrokes.map { stroke in
+                .array(stroke.flatMap { [.real(Double($0.x)), .real(Double($0.y))] })
+            }
+            try appendAnnotation(
+                pageIndex: pageIndex, subtype: "Ink", subject: "Pencil", flags: 4,
+                rect: rect,
+                nm: UUID().uuidString.uppercased(), contents: contents, author: author, color: color, createdAt: createdAt,
+                extra: ["InkList": .array(inkList), "BS": .dict(["W": .real(Double(width))])],
+                appearance: PDFAppearanceGenerator.inkStream(strokes: validStrokes, strokeWidth: width, rect: rect, color: Self.apColor(for: color)),
+                session: &s
+            )
+
         case let .update(sourceID, contents, author, color, modifiedAt):
             let found = try resolveAnnotation(sourceID: sourceID, session: s)
             var dict = found.dict

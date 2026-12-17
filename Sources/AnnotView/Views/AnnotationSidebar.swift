@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 
 struct AnnotationSidebar: View {
@@ -9,10 +10,6 @@ struct AnnotationSidebar: View {
     var topChromeHeight: CGFloat = 52
     @FocusState private var annotationListIsFocused: Bool
     @Namespace private var selectionNamespace
-    @State private var hoveringClearChip = false
-    @State private var hoveringNextPending = false
-    @State private var filterMenuTarget = AnnotationStatusMenuTarget()
-    @State private var filterAnchorView: NSView?
     @State private var snapshotCache = SidebarSnapshotCache()
     @State private var selectionAnchorID: UUID?
     @State private var lastSidebarClickedID: UUID?
@@ -25,9 +22,13 @@ struct AnnotationSidebar: View {
 
     var body: some View {
         let current = snapshot
-        let singleSelectedID: UUID? = (documentManager.selectedAnnotationIDs.count == 1)
-            ? documentManager.selectedAnnotationIDs.first.flatMap { current.visibleAnnotationIDs.contains($0) ? $0 : nil }
+        let selectedIDs = documentManager.selectedAnnotationIDs
+        let primarySelectedID = documentManager.selectedAnnotationID
+        let singleSelectedID: UUID? = (selectedIDs.count == 1)
+            ? selectedIDs.first.flatMap { current.visibleAnnotationIDs.contains($0) ? $0 : nil }
             : nil
+        let updatingIDs = documentManager.updatingAnnotationIDs
+        let isSaving = documentManager.isSavingAnnotation
         Group {
             if documentManager.document == nil {
                 ContentUnavailableView("Annotations", systemImage: "text.bubble").padding(.top, topChromeHeight)
@@ -40,56 +41,78 @@ struct AnnotationSidebar: View {
                 .padding(.top, topChromeHeight)
             } else {
                 VStack(spacing: 0) {
-                    statusFilterHeader(snapshot: current)
+                    SidebarStatusFilterHeader(
+                        statusFilter: statusFilter,
+                        filteredCount: current.filteredCount,
+                        pendingCount: current.pendingCount,
+                        topChromeHeight: topChromeHeight,
+                        onSetFilter: setFilter
+                    )
                     Divider()
                     ZStack {
+                        ScrollViewReader { proxy in
+                            let firstPageIndex = current.pageGroups.first?.pageIndex
+                            ScrollView(.vertical) {
+                                LazyVStack(alignment: .leading, spacing: 0) {
+                                    ForEach(current.pageGroups) { group in
+                                        pageSection(
+                                            for: group,
+                                            isFirst: group.pageIndex == firstPageIndex,
+                                            selectedIDs: selectedIDs,
+                                            primarySelectedID: primarySelectedID,
+                                            activeSingleSelectedID: singleSelectedID,
+                                            updatingIDs: updatingIDs,
+                                            isSaving: isSaving,
+                                            snapshot: current
+                                        )
+                                    }
+                                }
+                                .padding(.bottom, 14)
+                                .animation(ReaderMotion.glide(0.16, reduceMotion: reduceMotion), value: selectedIDs)
+                                .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: documentManager.annotationsRevision)
+                            }
+                            .scrollIndicators(.automatic)
+                            .focusable().focusEffectDisabled().focused($annotationListIsFocused)
+                            .onKeyPress(.upArrow) { stepSelection(delta: -1, in: current) }
+                            .onKeyPress(.downArrow) { stepSelection(delta: 1, in: current) }
+                            .onDeleteCommand {
+                                guard !documentManager.isSavingAnnotation else { return }
+                                let targets = documentManager.selectedAnnotations(onlyDeletable: true)
+                                AnnotationDeleteConfirmation.confirmAndDelete(targets, in: documentManager, from: NSApp.keyWindow ?? NSApp.mainWindow)
+                            }
+                            .onChange(of: documentManager.selectedAnnotationID) { oldID, selectedID in
+                                scrollSelectedIntoView(oldID: oldID, selectedID: selectedID, snapshot: current, proxy: proxy)
+                            }
+                        }
+                        .opacity(current.threads.isEmpty ? 0 : 1)
+                        .allowsHitTesting(!current.threads.isEmpty)
+
                         if current.threads.isEmpty {
                             emptyFilterState
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .transition(ReaderMotion.transition(reduceMotion: reduceMotion, scale: 0.96))
-                        } else {
-                            ScrollViewReader { proxy in
-                                ScrollView(.vertical) {
-                                    LazyVStack(alignment: .leading, spacing: 0) {
-                                        ForEach(Array(current.pageGroups.enumerated()), id: \.element.id) { idx, group in
-                                            pageSection(for: group, isFirst: idx == 0, activeSingleSelectedID: singleSelectedID, snapshot: current)
-                                        }
-                                    }
-                                    .padding(.bottom, 14)
-                                    .animation(ReaderMotion.glide(0.16, reduceMotion: reduceMotion), value: documentManager.selectedAnnotationIDs)
-                                    .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: documentManager.annotationsRevision)
-                                    .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: statusFilter)
-                                }
-                                .scrollIndicators(.automatic)
-                                .readerEdgeFade(top: 8, bottom: 8)
-                                .focusable().focusEffectDisabled().focused($annotationListIsFocused)
-                                .onKeyPress(.upArrow) { stepSelection(delta: -1, in: current) }
-                                .onKeyPress(.downArrow) { stepSelection(delta: 1, in: current) }
-                                .onDeleteCommand {
-                                    guard !documentManager.isSavingAnnotation else { return }
-                                    let targets = documentManager.annotations.filter { documentManager.selectedAnnotationIDs.contains($0.id) && $0.sourceID != nil }
-                                    AnnotationDeleteConfirmation.confirmAndDelete(targets, in: documentManager, from: NSApp.keyWindow ?? NSApp.mainWindow)
-                                }
-                                .onChange(of: documentManager.selectedAnnotationID) { oldID, selectedID in
-                                    scrollSelectedIntoView(oldID: oldID, selectedID: selectedID, snapshot: current, proxy: proxy)
-                                }
-                            }
-                            .transition(.opacity)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: current.threads.isEmpty)
                     Divider()
-                    reviewStatusFooter(snapshot: current)
+                    SidebarReviewStatusFooter(
+                        statusFilter: statusFilter,
+                        totalCount: current.totalCount,
+                        filteredCount: current.filteredCount,
+                        pendingCount: current.pendingCount,
+                        onNextPending: { documentManager.goToNextPendingAnnotation() }
+                    )
                 }
             }
         }
         .onChange(of: documentManager.documentURL) {
             collapsedPages.removeAll(); selectionAnchorID = nil; lastSidebarClickedID = nil
-            selectionGlideEpoch = 0; filterAnchorView = nil; statusFilter = nil
+            selectionGlideEpoch = 0; statusFilter = nil
         }
-        .onChange(of: statusFilter) { _, next in if next == nil { filterAnchorView = nil } }
-        .onChange(of: current.visibleAnnotationIDs) { _, ids in documentManager.retainSelectedAnnotations(ids) }
+        .onChange(of: SidebarVisibilityKey(revision: current.annotationsRevision, filter: current.statusFilter)) { _, _ in
+            documentManager.retainSelectedAnnotations(current.visibleAnnotationIDs)
+        }
     }
 
     private func scrollSelectedIntoView(oldID: UUID?, selectedID: UUID?, snapshot current: SidebarSnapshot, proxy: ScrollViewProxy) {
@@ -111,7 +134,16 @@ struct AnnotationSidebar: View {
     }
 
     @ViewBuilder
-    private func pageSection(for group: AnnotationPageGroup, isFirst: Bool, activeSingleSelectedID: UUID?, snapshot: SidebarSnapshot) -> some View {
+    private func pageSection(
+        for group: AnnotationPageGroup,
+        isFirst: Bool,
+        selectedIDs: Set<UUID>,
+        primarySelectedID: UUID?,
+        activeSingleSelectedID: UUID?,
+        updatingIDs: Set<UUID>,
+        isSaving: Bool,
+        snapshot: SidebarSnapshot
+    ) -> some View {
         let isExpanded = !collapsedPages.contains(group.pageIndex)
         let rowsTransition: AnyTransition = reduceMotion ? .opacity : .asymmetric(
             insertion: .opacity.combined(with: .offset(y: -6)), removal: .opacity.combined(with: .offset(y: -4))
@@ -122,20 +154,53 @@ struct AnnotationSidebar: View {
             }
         }
         if isExpanded {
-            VStack(spacing: 3) {
-                ForEach(group.rows) { row in
-                    AnnotationListItem(
-                        annotation: row.annotation, isReply: row.isReply, isListFocused: annotationListIsFocused,
-                        activeSingleSelectedID: activeSingleSelectedID, selectionNamespace: selectionNamespace, selectionGlideEpoch: selectionGlideEpoch,
-                        onSelect: { handleRowClick(row.annotation, in: snapshot) },
-                        onDoubleClick: { annotationListIsFocused = true; documentManager.edit(annotation: row.annotation) }
-                    )
-                    .id(row.annotation.id)
-                    .transition(ReaderMotion.transition(reduceMotion: reduceMotion, scale: 0.985, anchor: .top))
-                }
+            ForEach(group.rows) { row in
+                let isSelected = selectedIDs.contains(row.id)
+                let isPrimary = isSelected && primarySelectedID == row.id
+                let isUpdating = updatingIDs.contains(row.id)
+                let batchSelectedCount = isSelected ? selectedIDs.count : 1
+                AnnotationListItem(
+                    row: row,
+                    isListFocused: annotationListIsFocused,
+                    isSelected: isSelected,
+                    isPrimarySelected: isPrimary,
+                    isSingleSelected: activeSingleSelectedID == row.id,
+                    selectionNamespace: selectionNamespace,
+                    selectionGlideEpoch: selectionGlideEpoch,
+                    isUpdating: isUpdating,
+                    isSavingAnnotation: isSaving,
+                    batchSelectedCount: batchSelectedCount,
+                    onSelect: { handleRowClick(row.annotation, in: snapshot) },
+                    onDoubleClick: { annotationListIsFocused = true; documentManager.edit(annotation: row.annotation) },
+                    onEdit: { documentManager.edit(annotation: row.annotation) },
+                    onDelete: { deleteTargets(for: row.annotation) },
+                    onSetStatus: { status in setStatus(status, for: row.annotation) }
+                )
+                .equatable()
+                .padding(.horizontal, 6)
+                .padding(.bottom, 3)
+                .id(row.id)
+                .transition(rowsTransition)
             }
-            .padding(.horizontal, 6).clipped().transition(rowsTransition)
         }
+    }
+
+    private func targetAnnotations(for annotation: Annotation) -> [Annotation] {
+        guard documentManager.selectedAnnotationIDs.contains(annotation.id) else { return [annotation] }
+        let matched = documentManager.selectedAnnotations()
+        return matched.isEmpty ? [annotation] : matched
+    }
+
+    private func deleteTargets(for annotation: Annotation) {
+        let targets = targetAnnotations(for: annotation)
+        guard !targets.isEmpty else { return }
+        AnnotationDeleteConfirmation.confirmAndDelete(targets, in: documentManager, from: NSApp.keyWindow ?? NSApp.mainWindow)
+    }
+
+    private func setStatus(_ status: Annotation.Status, for annotation: Annotation) {
+        let targets = targetAnnotations(for: annotation)
+        guard !targets.isEmpty else { return }
+        Task { await documentManager.updateStatus(of: targets, to: status) }
     }
 
     private func orderedExpandedRowIDs(in snapshot: SidebarSnapshot) -> [UUID] {
@@ -188,31 +253,40 @@ struct AnnotationSidebar: View {
     }
 
     private func setFilter(_ next: Annotation.Status?) {
-        ReaderMotion.perform(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion)) { statusFilter = next }
+        statusFilter = next
     }
+}
 
-    private func statusFilterHeader(snapshot: SidebarSnapshot) -> some View {
+private struct SidebarStatusFilterHeader: View {
+    let statusFilter: Annotation.Status?
+    let filteredCount, pendingCount: Int
+    let topChromeHeight: CGFloat
+    let onSetFilter: (Annotation.Status?) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveringClearChip = false
+    @State private var filterMenuTarget = AnnotationStatusMenuTarget()
+
+    var body: some View {
         let swap = ReaderMotion.transition(reduceMotion: reduceMotion, scale: 0.96, anchor: .leading)
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             if let statusFilter {
                 let chipColor = statusFilter == .none ? Color.accentColor : statusFilter.tint
                 HStack(spacing: 0) {
                     Button {
-                        AnnotationStatusMenu.present(selection: statusFilter, includeAll: true, anchor: filterAnchorView,
-                                                     alignment: .trailing, target: filterMenuTarget) { setFilter($0) }
+                        AnnotationStatusMenu.presentFromCurrentEvent(selection: statusFilter, includeAll: true,
+                                                                     alignment: .leading, target: filterMenuTarget) { onSetFilter($0) }
                     } label: {
                         HStack(spacing: 5) {
                             Circle().fill(chipColor).frame(width: 5.5, height: 5.5).accessibilityHidden(true)
                             Text(statusFilter.displayName).font(.system(size: 12, weight: .medium)).foregroundStyle(.primary)
-                            Text("\(snapshot.filteredCount)").font(.system(size: 11, weight: .medium)).monospacedDigit()
+                            Text("\(filteredCount)").font(.system(size: 11, weight: .medium)).monospacedDigit()
                                 .contentTransition(.numericText()).foregroundStyle(.secondary)
                         }
                         .padding(.leading, 10).padding(.trailing, 4).frame(height: 28).contentShape(Rectangle())
-                        .background(MenuAnchorView(view: $filterAnchorView))
                     }
                     .buttonStyle(.plain)
 
-                    Button { setFilter(nil) } label: {
+                    Button { onSetFilter(nil) } label: {
                         Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold)).foregroundStyle(.secondary)
                             .frame(width: 22, height: 28).contentShape(Rectangle())
                     }
@@ -224,7 +298,7 @@ struct AnnotationSidebar: View {
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("Notes").font(.system(size: 13, weight: .semibold)).tracking(-0.1)
-                    Text(snapshot.pendingCount > 0 ? "\(snapshot.pendingCount) left" : "All done")
+                    Text(pendingCount > 0 ? "\(pendingCount) left" : "All done")
                         .font(.system(size: 11)).monospacedDigit().contentTransition(.numericText()).foregroundStyle(.tertiary)
                 }
                 .padding(.leading, 4).transition(swap)
@@ -234,16 +308,24 @@ struct AnnotationSidebar: View {
         .padding(.leading, 12).padding(.trailing, 96).padding(.top, 7).frame(height: max(48, topChromeHeight + 2))
         .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: statusFilter)
     }
+}
 
-    private func reviewStatusFooter(snapshot: SidebarSnapshot) -> some View {
-        let reviewed = max(0, snapshot.totalCount - snapshot.pendingCount)
-        let allReviewed = snapshot.totalCount > 0 && snapshot.pendingCount == 0
-        let label = statusFilter.map { "\(snapshot.filteredCount) of \(snapshot.totalCount) \($0.displayName.lowercased())" }
-            ?? (allReviewed ? "All \(snapshot.totalCount) resolved" : "\(reviewed) of \(snapshot.totalCount) resolved")
-        let helpText = statusFilter.map { "Showing \(snapshot.filteredCount) of \(snapshot.totalCount) \($0.displayName.lowercased()) annotations" }
-            ?? "\(reviewed) of \(snapshot.totalCount) resolved · \(snapshot.pendingCount) pending"
+private struct SidebarReviewStatusFooter: View {
+    let statusFilter: Annotation.Status?
+    let totalCount, filteredCount, pendingCount: Int
+    let onNextPending: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveringNextPending = false
 
-        return HStack(spacing: 6) {
+    var body: some View {
+        let reviewed = max(0, totalCount - pendingCount)
+        let allReviewed = totalCount > 0 && pendingCount == 0
+        let label = statusFilter.map { "\(filteredCount) of \(totalCount) \($0.displayName.lowercased())" }
+            ?? (allReviewed ? "All \(totalCount) resolved" : "\(reviewed) of \(totalCount) resolved")
+        let helpText = statusFilter.map { "Showing \(filteredCount) of \(totalCount) \($0.displayName.lowercased()) annotations" }
+            ?? "\(reviewed) of \(totalCount) resolved · \(pendingCount) pending"
+
+        HStack(spacing: 6) {
             if statusFilter == nil && allReviewed {
                 Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.secondary)
                     .accessibilityHidden(true).transition(.opacity)
@@ -253,8 +335,8 @@ struct AnnotationSidebar: View {
                 .animation(ReaderMotion.glide(ReaderMotion.panel, reduceMotion: reduceMotion), value: label)
                 .help(helpText)
             Spacer(minLength: 4)
-            if snapshot.pendingCount > 0 {
-                Button { documentManager.goToNextPendingAnnotation() } label: {
+            if pendingCount > 0 {
+                Button(action: onNextPending) {
                     HStack(spacing: 2.5) {
                         Text("Next").font(.system(size: 11, weight: .medium))
                         Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold))
@@ -264,28 +346,109 @@ struct AnnotationSidebar: View {
                     .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hoveringNextPending ? Color.primary.opacity(0.07) : .clear))
                     .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
-                .buttonStyle(PressSinkButtonStyle()).fixedSize().transition(.opacity)
+                .buttonStyle(PressSinkButtonStyle(fixedWidth: 44)).fixedSize().transition(.opacity)
                 .onAnimatedHover($hoveringNextPending, reduceMotion: reduceMotion)
                 .accessibilityLabel("Next Pending Annotation").help("Next Pending Annotation (⌘])")
             }
         }
         .padding(.horizontal, 14).frame(height: 28)
-        .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: snapshot.pendingCount > 0)
+        .animation(ReaderMotion.glide(ReaderMotion.normal, reduceMotion: reduceMotion), value: pendingCount > 0)
     }
 }
 
-// MARK: - Snapshot Cache & Tap Tracker
+// MARK: - Snapshot Cache, Date Cache & Tap Tracker
+
+private struct SidebarVisibilityKey: Equatable {
+    let revision: Int
+    let filter: Annotation.Status?
+}
+
+private enum SidebarDateCache {
+    private struct State {
+        var localeID = Locale.current.identifier
+        var timeZoneID = TimeZone.current.identifier
+        var calendar = Calendar.current
+        var cache: [Int: String?] = [:]
+    }
+
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+
+    static func formattedMonthDay(for date: Date) -> String? {
+        let curLocale = Locale.current.identifier
+        let curTZ = TimeZone.current.identifier
+        // 15-minute buckets are aligned with midnight across all modern IANA time zones.
+        let bucket = Int(floor(date.timeIntervalSince1970 / 900.0))
+        return state.withLock { s in
+            if curLocale != s.localeID || curTZ != s.timeZoneID {
+                s.localeID = curLocale; s.timeZoneID = curTZ; s.calendar = Calendar.current
+                s.cache.removeAll(keepingCapacity: true)
+            }
+            if let hit = s.cache[bucket] { return hit }
+            let formatted: String? = s.calendar.component(.year, from: date) >= 1980
+                ? date.formatted(.dateTime.month(.abbreviated).day())
+                : nil
+            if s.cache.count >= 512 { s.cache.removeAll(keepingCapacity: true) }
+            s.cache[bucket] = formatted
+            return formatted
+        }
+    }
+}
 
 @MainActor
 final class SidebarSnapshotCache {
-    private var cached: SidebarSnapshot?
+    private struct RevisionBase {
+        let annotationsRevision: Int
+        let allThreads: [AnnotationThread]
+        let pendingCount: Int
+        let rowsByID: [UUID: SidebarRow]
+        var snapshotsByFilter: [Annotation.Status?: SidebarSnapshot] = [:]
+    }
+
+    private var base: RevisionBase?
     private(set) var buildCount = 0
 
     func snapshot(annotations: [Annotation], annotationsRevision: Int, statusFilter: Annotation.Status?) -> SidebarSnapshot {
-        if let cached, cached.annotationsRevision == annotationsRevision, cached.statusFilter == statusFilter { return cached }
+        if let existing = base, existing.annotationsRevision == annotationsRevision,
+           let cached = existing.snapshotsByFilter[statusFilter] {
+            return cached
+        }
         buildCount += 1
-        let next = SidebarSnapshot.build(annotations: annotations, annotationsRevision: annotationsRevision, statusFilter: statusFilter)
-        cached = next
+        let activeBase: RevisionBase
+        if let existing = base, existing.annotationsRevision == annotationsRevision {
+            activeBase = existing
+        } else {
+            let prevRows = base?.rowsByID
+            let allThreads = AnnotationThreading.group(annotations)
+            var pending = 0
+            var rowsByID: [UUID: SidebarRow] = [:]
+            rowsByID.reserveCapacity(annotations.count)
+            for t in allThreads {
+                if t.root.status == .none { pending += 1 }
+                if let reused = prevRows?[t.root.id], !reused.isReply, reused.annotation == t.root {
+                    rowsByID[t.root.id] = reused
+                } else {
+                    rowsByID[t.root.id] = SidebarRow(annotation: t.root, isReply: false)
+                }
+                for reply in t.replies {
+                    if let reused = prevRows?[reply.id], reused.isReply, reused.annotation == reply {
+                        rowsByID[reply.id] = reused
+                    } else {
+                        rowsByID[reply.id] = SidebarRow(annotation: reply, isReply: true)
+                    }
+                }
+            }
+            activeBase = RevisionBase(annotationsRevision: annotationsRevision, allThreads: allThreads, pendingCount: pending, rowsByID: rowsByID)
+        }
+        let next = SidebarSnapshot.build(
+            allThreads: activeBase.allThreads,
+            pendingCount: activeBase.pendingCount,
+            cachedRows: activeBase.rowsByID,
+            annotationsRevision: annotationsRevision,
+            statusFilter: statusFilter
+        )
+        var updatedBase = activeBase
+        updatedBase.snapshotsByFilter[statusFilter] = next
+        base = updatedBase
         return next
     }
 }
@@ -328,6 +491,16 @@ struct SidebarSnapshot: Equatable {
     static func build(annotations: [Annotation], annotationsRevision: Int, statusFilter: Annotation.Status?) -> SidebarSnapshot {
         let allThreads = AnnotationThreading.group(annotations)
         let pending = allThreads.reduce(0) { $0 + ($1.root.status == .none ? 1 : 0) }
+        return build(allThreads: allThreads, pendingCount: pending, cachedRows: nil, annotationsRevision: annotationsRevision, statusFilter: statusFilter)
+    }
+
+    fileprivate static func build(
+        allThreads: [AnnotationThread],
+        pendingCount: Int,
+        cachedRows: [UUID: SidebarRow]?,
+        annotationsRevision: Int,
+        statusFilter: Annotation.Status?
+    ) -> SidebarSnapshot {
         let threads: [AnnotationThread] = statusFilter.map { filter in
             allThreads.compactMap { t in
                 if t.root.status == filter { return t }
@@ -337,21 +510,50 @@ struct SidebarSnapshot: Equatable {
             }
         } ?? allThreads
 
-        let pageGroups = Dictionary(grouping: threads, by: \.root.pageIndex)
-            .map { AnnotationPageGroup(pageIndex: $0.key, threads: $0.value) }
-            .sorted { $0.pageIndex < $1.pageIndex }
+        let pageGroups: [AnnotationPageGroup]
+        if threads.isEmpty {
+            pageGroups = []
+        } else {
+            var isSortedByPage = true
+            var prevPage = threads[0].root.pageIndex
+            for i in 1..<threads.count {
+                let p = threads[i].root.pageIndex
+                if p < prevPage { isSortedByPage = false; break }
+                prevPage = p
+            }
+            if isSortedByPage {
+                var groups: [AnnotationPageGroup] = []
+                groups.reserveCapacity(min(threads.count, 256))
+                var start = 0
+                while start < threads.count {
+                    let pageIndex = threads[start].root.pageIndex
+                    var end = start &+ 1
+                    while end < threads.count && threads[end].root.pageIndex == pageIndex { end &+= 1 }
+                    groups.append(AnnotationPageGroup(pageIndex: pageIndex, threads: Array(threads[start..<end]), cachedRows: cachedRows))
+                    start = end
+                }
+                pageGroups = groups
+            } else {
+                pageGroups = Dictionary(grouping: threads, by: \.root.pageIndex)
+                    .map { AnnotationPageGroup(pageIndex: $0.key, threads: $0.value, cachedRows: cachedRows) }
+                    .sorted { $0.pageIndex < $1.pageIndex }
+            }
+        }
 
-        var visibleIDs = Set<UUID>(), pageMap: [UUID: Int] = [:], rowMap: [UUID: Int] = [:]
+        let estimatedRows = threads.count
+        var visibleIDs = Set<UUID>(minimumCapacity: estimatedRows)
+        var pageMap = [UUID: Int](minimumCapacity: estimatedRows)
+        var rowMap = [UUID: Int](minimumCapacity: estimatedRows)
         var flatIdx = 0
         for g in pageGroups {
             for r in g.rows {
-                visibleIDs.insert(r.id); pageMap[r.id] = g.pageIndex; rowMap[r.id] = flatIdx; flatIdx += 1
+                visibleIDs.insert(r.id); pageMap[r.id] = g.pageIndex; rowMap[r.id] = flatIdx; flatIdx &+= 1
             }
         }
         return SidebarSnapshot(
             annotationsRevision: annotationsRevision, statusFilter: statusFilter, threads: threads, pageGroups: pageGroups,
             visibleAnnotationIDs: visibleIDs, pageIndexByAnnotationID: pageMap, rowIndexByAnnotationID: rowMap,
-            totalCount: allThreads.count, pendingCount: pending, filteredCount: threads.count
+            totalCount: allThreads.count, pendingCount: pendingCount, filteredCount: threads.count
         )
     }
 }
@@ -360,6 +562,24 @@ struct SidebarRow: Identifiable, Equatable {
     var id: UUID { annotation.id }
     let annotation: Annotation
     let isReply: Bool
+    let commentText: String?
+    let markedText: String?
+    let authorDateText: String
+    let isResolved: Bool
+
+    init(annotation: Annotation, isReply: Bool) {
+        self.annotation = annotation
+        self.isReply = isReply
+        self.commentText = annotation.contents?.trimmedNilIfEmpty
+        self.markedText = annotation.markedText?.trimmedNilIfEmpty
+        let author = annotation.author?.trimmedNilIfEmpty ?? "Unknown author"
+        if let date = annotation.createdDate, let dateLabel = SidebarDateCache.formattedMonthDay(for: date) {
+            self.authorDateText = "\(author) · \(dateLabel)"
+        } else {
+            self.authorDateText = author
+        }
+        self.isResolved = annotation.status == .completed || annotation.status == .rejected || annotation.status == .cancelled
+    }
 }
 
 struct AnnotationPageGroup: Identifiable, Equatable {
@@ -369,13 +589,16 @@ struct AnnotationPageGroup: Identifiable, Equatable {
     let rows: [SidebarRow]
     let totalRowCount, pendingCount: Int
 
-    init(pageIndex: Int, threads: [AnnotationThread]) {
+    init(pageIndex: Int, threads: [AnnotationThread], cachedRows: [UUID: SidebarRow]? = nil) {
         self.pageIndex = pageIndex; self.threads = threads
         var rows: [SidebarRow] = [], pending = 0
+        rows.reserveCapacity(threads.count)
         for t in threads {
             if t.root.status == .none { pending += 1 }
-            rows.append(SidebarRow(annotation: t.root, isReply: false))
-            rows.append(contentsOf: t.replies.map { SidebarRow(annotation: $0, isReply: true) })
+            rows.append(cachedRows?[t.root.id] ?? SidebarRow(annotation: t.root, isReply: false))
+            for reply in t.replies {
+                rows.append(cachedRows?[reply.id] ?? SidebarRow(annotation: reply, isReply: true))
+            }
         }
         (self.rows, self.totalRowCount, self.pendingCount) = (rows, rows.count, pending)
     }
@@ -415,7 +638,7 @@ private struct PageSectionHeader: View {
             }
             .padding(.horizontal, 14).padding(.top, isFirst ? 10 : 18).padding(.bottom, 6).contentShape(Rectangle())
         }
-        .buttonStyle(PressSinkButtonStyle())
+        .buttonStyle(PressSinkButtonStyle(fixedWidth: 240))
         .onAnimatedHover($isHovering, reduceMotion: reduceMotion)
         .accessibilityLabel("Page \(pageIndex + 1), \(count) annotations")
         .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
@@ -424,79 +647,90 @@ private struct PageSectionHeader: View {
     }
 }
 
-private struct AnnotationListItem: View {
-    @Environment(PDFDocumentManager.self) private var documentManager
+private struct AnnotationListItem: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringRow = false
     @State private var hoveringStatus = false
     @State private var menuTarget = AnnotationStatusMenuTarget()
-    @State private var statusAnchorView: NSView?
-    let annotation: Annotation
-    var isReply = false, isListFocused = false
-    let activeSingleSelectedID: UUID?
+    let row: SidebarRow
+    let isListFocused: Bool
+    let isSelected: Bool
+    let isPrimarySelected: Bool
+    let isSingleSelected: Bool
     let selectionNamespace: Namespace.ID
     let selectionGlideEpoch: Int
-    let onSelect, onDoubleClick: () -> Void
+    let isUpdating: Bool
+    let isSavingAnnotation: Bool
+    let batchSelectedCount: Int
+    let onSelect: () -> Void
+    let onDoubleClick: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+    let onSetStatus: (Annotation.Status) -> Void
 
-    private var isSelected: Bool { documentManager.selectedAnnotationIDs.contains(annotation.id) }
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row
+            && lhs.isListFocused == rhs.isListFocused
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isPrimarySelected == rhs.isPrimarySelected
+            && lhs.isSingleSelected == rhs.isSingleSelected
+            && (!lhs.isSingleSelected || lhs.selectionGlideEpoch == rhs.selectionGlideEpoch)
+            && lhs.isUpdating == rhs.isUpdating
+            && lhs.isSavingAnnotation == rhs.isSavingAnnotation
+            && lhs.batchSelectedCount == rhs.batchSelectedCount
+    }
+
+    private var annotation: Annotation { row.annotation }
+    private var isReply: Bool { row.isReply }
     private var isEmphasized: Bool { isSelected && isListFocused && controlActiveState == .key }
-    private var isResolved: Bool { annotation.status == .completed || annotation.status == .rejected || annotation.status == .cancelled }
+    private var isResolved: Bool { row.isResolved }
     private var isCompact: Bool { isResolved && !isSelected }
-    private var isExpanded: Bool { isSelected && documentManager.selectedAnnotationID == annotation.id }
-    private var commentText: String? { annotation.contents?.trimmedNilIfEmpty }
-    private var markedText: String? { annotation.markedText?.trimmedNilIfEmpty }
+    private var isExpanded: Bool { isPrimarySelected }
+    private var commentText: String? { row.commentText }
+    private var markedText: String? { row.markedText }
     private var kindTint: Color { annotation.color.swiftUIColor }
     private var bodyInk: Color { isEmphasized ? .white : (isResolved ? Color.primary.opacity(colorScheme == .dark ? 0.54 : 0.52) : .primary) }
     private var metaInk: Color { isEmphasized ? Color.white.opacity(0.68) : Color.secondary.opacity(0.72) }
-
-    private var statusTargets: [Annotation] {
-        guard documentManager.selectedAnnotationIDs.contains(annotation.id) else { return [annotation] }
-        let matched = documentManager.annotations.filter { documentManager.selectedAnnotationIDs.contains($0.id) }
-        return matched.isEmpty ? [annotation] : matched
-    }
-
-    private var statusUpdateInProgress: Bool { statusTargets.contains { documentManager.updatingAnnotationIDs.contains($0.id) } }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             if isCompact {
                 compactRowBody.transition(.opacity)
             } else {
-                expandedRowBody.transition(ReaderMotion.transition(reduceMotion: reduceMotion, scale: 0.99, anchor: .topLeading))
+                expandedRowBody.transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background { rowBackgroundLayer }
         .clipShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
-        .animation(ReaderMotion.glide(0.16, reduceMotion: reduceMotion), value: isCompact)
         .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: isEmphasized)
         .onAnimatedHover($isHoveringRow, reduceMotion: reduceMotion)
         .onTapGesture { if (NSApp.currentEvent?.clickCount ?? 1) == 1 { onSelect() } }
         .simultaneousGesture(TapGesture(count: 2).onEnded(onDoubleClick))
         .contextMenu {
-            if statusTargets.count == 1 {
+            if batchSelectedCount == 1 {
                 Button("Copy", systemImage: "doc.on.doc") { if let commentText { NSPasteboard.copyString(commentText) } }.disabled(commentText == nil)
-                Button("Edit…", systemImage: "pencil") { documentManager.edit(annotation: annotation) }
+                Button("Edit…", systemImage: "pencil") { onEdit() }
                 Divider()
             }
-            Button(statusTargets.count == 1 ? "Delete" : "Delete \(statusTargets.count) Annotations", systemImage: "trash", role: .destructive) {
-                AnnotationDeleteConfirmation.confirmAndDelete(statusTargets, in: documentManager, from: NSApp.keyWindow ?? NSApp.mainWindow)
+            Button(batchSelectedCount == 1 ? "Delete" : "Delete \(batchSelectedCount) Annotations", systemImage: "trash", role: .destructive) {
+                onDelete()
             }
-            .disabled(documentManager.isSavingAnnotation || statusTargets.allSatisfy { $0.sourceID == nil })
+            .disabled(isSavingAnnotation || (batchSelectedCount == 1 && annotation.sourceID == nil))
             Divider()
             Menu("Set Status") {
                 Picker("Status", selection: Binding(
-                    get: { let s = Set(statusTargets.map(\.status)); return s.count == 1 ? (s.first ?? annotation.status) : annotation.status },
-                    set: { setStatus($0) }
+                    get: { annotation.status },
+                    set: { onSetStatus($0) }
                 )) {
                     ForEach(Annotation.Status.selectableCases, id: \.self) { Text($0.displayName).help($0.help).tag($0) }
                 }
                 .pickerStyle(.inline).labelsHidden()
             }
-            .disabled(statusUpdateInProgress)
+            .disabled(isUpdating)
         }
     }
 
@@ -504,7 +738,7 @@ private struct AnnotationListItem: View {
     private var rowBackgroundLayer: some View {
         if isSelected {
             let fill = isEmphasized ? Color.accentColor : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
-            let isSingle = !reduceMotion && activeSingleSelectedID == annotation.id
+            let isSingle = !reduceMotion && isSingleSelected
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 7.5, style: .continuous).fill(fill)
                     .matchedGeometry(if: isSingle, id: "sidebarSelectionPill-\(selectionGlideEpoch)", in: selectionNamespace)
@@ -565,7 +799,7 @@ private struct AnnotationListItem: View {
                 }
                 HStack(spacing: 6) {
                     Circle().fill(isEmphasized ? Color.white.opacity(0.78) : kindTint.opacity(0.78)).frame(width: 5.5, height: 5.5).accessibilityHidden(true)
-                    Text(authorDateText).font(.system(size: 10.5)).foregroundStyle(metaInk).lineLimit(1).truncationMode(.tail)
+                    Text(row.authorDateText).font(.system(size: 10.5)).foregroundStyle(metaInk).lineLimit(1).truncationMode(.tail)
                     if isReply {
                         Image(systemName: "arrow.turn.down.right").font(.system(size: 8.5)).foregroundStyle(metaInk).accessibilityLabel("Reply")
                     }
@@ -580,7 +814,6 @@ private struct AnnotationListItem: View {
     }
 
     private func statusButton(compact: Bool) -> some View {
-        let isUpdating = documentManager.updatingAnnotationIDs.contains(annotation.id)
         let compactSymbol: String = switch annotation.status {
         case .completed, .accepted: "checkmark"
         case .rejected: "xmark"
@@ -597,8 +830,8 @@ private struct AnnotationListItem: View {
         let editorialHover = isEmphasized ? Color.white.opacity(0.18) : Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.065)
 
         return Button {
-            AnnotationStatusMenu.present(selection: annotation.status, includeAll: false, anchor: statusAnchorView,
-                                         alignment: compact ? .leading : .trailing, target: menuTarget) { if let next = $0 { setStatus(next) } }
+            AnnotationStatusMenu.presentFromCurrentEvent(selection: annotation.status, includeAll: false,
+                                                         alignment: compact ? .leading : .trailing, target: menuTarget) { if let next = $0 { onSetStatus(next) } }
         } label: {
             Group {
                 if compact {
@@ -622,28 +855,13 @@ private struct AnnotationListItem: View {
                         .contentShape(Rectangle())
                 }
             }
-            .background(MenuAnchorView(view: $statusAnchorView))
         }
-        .buttonStyle(PressSinkButtonStyle(fixedWidth: compact ? 18 : nil))
+        .buttonStyle(PressSinkButtonStyle(fixedWidth: compact ? 18 : 52))
         .fixedSize()
         .opacity(!compact && !(isHoveringRow || hoveringStatus || isSelected || annotation.status != .none) ? 0.56 : 1)
         .onAnimatedHover($hoveringStatus, reduceMotion: reduceMotion)
-        .disabled(statusUpdateInProgress)
+        .disabled(isUpdating)
         .accessibilityLabel("Status: \(annotation.status.displayName)")
         .help("\(annotation.status.displayName): \(annotation.status.help)")
-    }
-
-    private var authorDateText: String {
-        let author = annotation.author?.trimmedNilIfEmpty ?? "Unknown author"
-        if let date = annotation.createdDate, Calendar.current.component(.year, from: date) >= 1980 {
-            return "\(author) · \(date.formatted(.dateTime.month(.abbreviated).day()))"
-        }
-        return author
-    }
-
-    private func setStatus(_ status: Annotation.Status) {
-        let targets = statusTargets
-        guard !targets.isEmpty else { return }
-        Task { await documentManager.updateStatus(of: targets, to: status) }
     }
 }

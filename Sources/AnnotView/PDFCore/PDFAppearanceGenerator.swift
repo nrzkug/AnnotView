@@ -49,8 +49,8 @@ enum PDFAppearanceGenerator {
                         (start, end) = (q.bottomLeft, q.bottomRight)
                     }
                 } else {
-                    start = CGPoint(x: (q.bottomLeft.x + q.topLeft.x) * 0.5, y: (q.bottomLeft.y + q.topLeft.y) * 0.5)
-                    end = CGPoint(x: (q.bottomRight.x + q.topRight.x) * 0.5, y: (q.bottomRight.y + q.topRight.y) * 0.5)
+                    start = PDFMarkupQuad.strikeoutPoint(bottom: q.bottomLeft, top: q.topLeft)
+                    end = PDFMarkupQuad.strikeoutPoint(bottom: q.bottomRight, top: q.topRight)
                 }
                 cmds.append("\(fmt(start.x)) \(fmt(start.y)) m\n\(fmt(end.x)) \(fmt(end.y)) l\nS")
             }
@@ -113,6 +113,25 @@ enum PDFAppearanceGenerator {
             return formXObject(body: "q\n/GS0 gs\n\(glyph)\nQ\n", bbox: bbox, opacity: color.opacity)
         }
         return formXObject(body: glyph + "\n", bbox: bbox, opacity: nil)
+    }
+
+    static func inkStream(strokes: [[CGPoint]], strokeWidth: CGFloat, rect: CGRect, color: Color) -> PDFObject? {
+        let valid = strokes.filter { !$0.isEmpty }
+        guard !valid.isEmpty else { return nil }
+        let width = max(0.5, Double(strokeWidth))
+        var cmds: [String] = ["q", "/GS0 gs", "\(fmt(width)) w", "1 J", "1 j", "\(fmt(color.red)) \(fmt(color.green)) \(fmt(color.blue)) RG"]
+        for stroke in valid {
+            guard let first = stroke.first else { continue }
+            cmds.append("\(fmt(first.x)) \(fmt(first.y)) m")
+            if stroke.count == 1 {
+                cmds.append("\(fmt(first.x + 0.01)) \(fmt(first.y)) l")
+            } else {
+                for p in stroke.dropFirst() { cmds.append("\(fmt(p.x)) \(fmt(p.y)) l") }
+            }
+            cmds.append("S")
+        }
+        cmds.append("Q")
+        return formXObject(body: cmds.joined(separator: "\n") + "\n", bbox: rectArray(rect), opacity: color.opacity)
     }
 
     static func boundingRect(for quads: [PDFMarkupQuad]) -> CGRect {

@@ -36,7 +36,7 @@ final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate 
             annotationTool: cs.annotationTool,
             colorRevision: cm.revision,
             statusFilter: cs.annotationStatusFilter,
-            hasAnnotations: !dm.annotations.isEmpty,
+            hasAnnotations: dm.hasAnnotations,
             onSidebarChange: { if cs.thumbnailSidebarIsPresented != $0 { cs.thumbnailSidebarIsPresented = $0 } },
             onInspectorChange: { if cs.inspectorIsPresented != $0 { cs.inspectorIsPresented = $0 } },
             onChromeHeightChange: { if cs.titleBarHeight != $0 { cs.titleBarHeight = $0 } },
@@ -62,6 +62,9 @@ final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate 
 
         super.init(window: window)
         window.delegate = self
+        if AnnotViewApplicationModel.shared.activeDocument == nil {
+            AnnotViewApplicationModel.shared.setActiveDocument(document)
+        }
 
         observationTasks = [
             Task { @MainActor [weak self, weak window] in
@@ -79,7 +82,7 @@ final class AnnotDocumentWindowController: NSWindowController, NSWindowDelegate 
             },
             Task { @MainActor [weak splitVC] in
                 for await s in Observations({
-                    (cs.thumbnailSidebarIsPresented, cs.inspectorIsPresented, cs.annotationTool, cm.revision, cs.annotationStatusFilter, !dm.annotations.isEmpty)
+                    (cs.thumbnailSidebarIsPresented, cs.inspectorIsPresented, cs.annotationTool, cm.revision, cs.annotationStatusFilter, dm.hasAnnotations)
                 }) {
                     splitVC?.updateState(sidebarVisible: s.0, inspectorVisible: s.1, annotationTool: s.2, colorRevision: s.3, statusFilter: s.4, hasAnnotations: s.5)
                 }

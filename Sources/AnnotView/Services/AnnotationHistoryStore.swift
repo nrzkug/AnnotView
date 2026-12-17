@@ -75,6 +75,43 @@ struct AnnotationHistoryStore {
     mutating func pushUndo(_ op: AnnotationHistoryOperation) { appendBounded(op, to: &undoStack) }
     mutating func pushRedo(_ op: AnnotationHistoryOperation) { appendBounded(op, to: &redoStack) }
 
+    /// Folds the initial comment of a newly created annotation into its creation undo entry
+    /// so a single Command+Z removes the annotation and Redo restores it with its comment.
+    @discardableResult
+    mutating func updateTopCreation(matchingSourceID sourceID: String, with updated: Annotation) -> Bool {
+        guard let last = undoStack.last,
+              case let .delete(snapshots, sourceIDs) = last.mutation,
+              let idx = snapshots.firstIndex(where: { $0.sourceID == sourceID }) else { return false }
+        var nextSnapshots = snapshots
+        nextSnapshots[idx] = updated
+        undoStack[undoStack.count - 1] = AnnotationHistoryOperation(
+            actionName: last.actionName,
+            mutation: .delete(snapshots: nextSnapshots, sourceIDs: sourceIDs)
+        )
+        return true
+    }
+
+    /// Drops the trailing creation entry (and any status/edit entries above it exclusively
+    /// targeting the same annotation) when a newly created empty annotation is cancelled.
+    mutating func dropTopOperations(forDiscardedSourceID sourceID: String) {
+        var cursor = undoStack.count - 1
+        while cursor >= 0 {
+            switch undoStack[cursor].mutation {
+            case let .delete(snapshots, sourceIDs):
+                if snapshots.count == 1, snapshots[0].sourceID == sourceID || sourceIDs == [sourceID] {
+                    undoStack.removeSubrange(cursor..<undoStack.count)
+                }
+                return
+            case let .statusUpdate(previous, _) where previous.allSatisfy({ $0.sourceID == sourceID }):
+                cursor -= 1
+            case let .update(id, _, _) where id == sourceID:
+                cursor -= 1
+            default:
+                return
+            }
+        }
+    }
+
     mutating func remapSourceIDs(_ map: [String: String]) {
         guard !map.isEmpty else { return }
         undoStack = undoStack.map { $0.remappingSourceIDs(map) }

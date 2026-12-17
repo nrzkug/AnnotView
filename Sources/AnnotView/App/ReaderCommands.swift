@@ -11,10 +11,7 @@ struct ReaderCommands: Commands {
 
     private var hasEmptyActiveWindow: Bool { AnnotViewApplicationModel.shared.activeDocument != nil && documentManager.document == nil }
     private var canMutate: Bool { documentManager.document != nil && !documentManager.isSavingAnnotation && documentManager.updatingAnnotationIDs.isEmpty }
-    private var selectedDeletableAnnotations: [Annotation] {
-        guard !documentManager.selectedAnnotationIDs.isEmpty else { return [] }
-        return documentManager.annotations.filter { documentManager.selectedAnnotationIDs.contains($0.id) && $0.sourceID != nil }
-    }
+    private var selectedDeletableCount: Int { documentManager.selectedDeletableAnnotationCount }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -67,20 +64,29 @@ struct ReaderCommands: Commands {
 
         CommandMenu("Annotate") {
             Picker("Tool", selection: $chromeState.annotationTool.animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: ReaderMotion.systemReduceMotion))) {
-                ForEach(AnnotationTool.allCases, id: \.self) { Text($0.label).tag($0) }
+                ForEach(AnnotationTool.allCases, id: \.self) { Text($0.shortcutLabel).tag($0) }
             }
             .pickerStyle(.inline)
             .disabled(documentManager.document == nil)
 
             Divider()
+            Toggle("Show Toolbar on Text Selection", isOn: $chromeState.showsSelectionToolbar)
+            Button("Cycle Text Markup Tools (⇧U)") { chromeState.annotationTool = chromeState.annotationTool.nextMarkupTool }
+                .disabled(documentManager.document == nil || chromeState.hasMarkupSelection || firstResponderUndo.isEditingText)
+            Divider()
+            Button("Highlight and Comment…") { chromeState.pdfView?.commentOnSelection(nil) }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(!canMutate || !chromeState.hasMarkupSelection || firstResponderUndo.isEditingText)
             markupButton("Highlight Selected Text", #selector(AnnotationPDFView.applyHighlightToSelection(_:)), key: "h")
             markupButton("Underline Selected Text", #selector(AnnotationPDFView.applyUnderlineToSelection(_:)), key: "u")
             markupButton("Strikethrough Selected Text", #selector(AnnotationPDFView.applyStrikethroughToSelection(_:)), key: "x")
             Divider()
 
-            Button(selectedDeletableAnnotations.count > 1 ? "Delete Selected Annotations" : "Delete Selected Annotation") {
+            Button("Edit Selected Annotation… (↩)") { chromeState.editSelection(in: documentManager) }
+                .disabled(!canMutate || firstResponderUndo.isEditingText || documentManager.selectedAnnotationIDs.count != 1)
+            Button(selectedDeletableCount > 1 ? "Delete Selected Annotations" : "Delete Selected Annotation") {
                 guard firstResponderUndo.activeEditableTextView() == nil else { return }
-                let targets = selectedDeletableAnnotations
+                let targets = documentManager.selectedAnnotations(onlyDeletable: true)
                 guard !targets.isEmpty else { return }
                 Task {
                     guard await AnnotationDeleteConfirmation.confirm(count: targets.count, from: NSApp.keyWindow ?? NSApp.mainWindow) else { return }
@@ -88,7 +94,7 @@ struct ReaderCommands: Commands {
                 }
             }
             .keyboardShortcut(.delete, modifiers: [])
-            .disabled(!canMutate || firstResponderUndo.isEditingText || selectedDeletableAnnotations.isEmpty)
+            .disabled(!canMutate || firstResponderUndo.isEditingText || selectedDeletableCount == 0)
         }
 
         CommandGroup(after: .help) {
@@ -105,7 +111,7 @@ struct ReaderCommands: Commands {
     private func markupButton(_ title: String, _ selector: Selector, key: KeyEquivalent) -> some View {
         Button(title) { Self.sendToActivePDFView(selector) }
             .keyboardShortcut(key, modifiers: [.control, .command])
-            .disabled(!canMutate || !chromeState.hasMarkupSelection)
+            .disabled(!canMutate || !chromeState.hasMarkupSelection || firstResponderUndo.isEditingText)
     }
 
     @MainActor static func toggleSidebar(in chromeState: ReaderChromeState, reduceMotion: Bool = ReaderMotion.systemReduceMotion) {

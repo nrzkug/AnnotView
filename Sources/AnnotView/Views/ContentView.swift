@@ -10,17 +10,71 @@ final class ReaderChromeState {
     var searchFocusRequestID = 0
     var annotationTool: AnnotationTool = .selection
     var annotationStatusFilter: Annotation.Status?
+    var showsSelectionToolbar: Bool {
+        didSet { defaults.set(showsSelectionToolbar, forKey: Keys.selectionToolbar) }
+    }
     var hasMarkupSelection = false
     var titleBarHeight: CGFloat = 52
 
     @ObservationIgnored private let defaults: UserDefaults
-    private enum Keys { static let sidebarVisible = "readerSidebarVisible", inspectorVisible = "readerInspectorVisible" }
+    private enum Keys {
+        static let sidebarVisible = "readerSidebarVisible", inspectorVisible = "readerInspectorVisible"
+        static let selectionToolbar = "readerSelectionToolbar"
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        defaults.register(defaults: [Keys.sidebarVisible: true, Keys.inspectorVisible: true])
+        defaults.register(defaults: [Keys.sidebarVisible: true, Keys.inspectorVisible: true, Keys.selectionToolbar: true])
+        showsSelectionToolbar = defaults.bool(forKey: Keys.selectionToolbar)
         thumbnailSidebarIsPresented = defaults.bool(forKey: Keys.sidebarVisible)
         inspectorIsPresented = defaults.bool(forKey: Keys.inspectorVisible)
+    }
+
+    @ObservationIgnored weak var pdfView: AnnotationPDFView?
+
+    func handleReaderKey(_ event: NSEvent, in window: NSWindow, manager: PDFDocumentManager) -> Bool {
+        guard !event.isARepeat, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              let source = event.window, window.attachedSheet == nil else { return false }
+        let shifted = event.modifierFlags.contains(.shift)
+        if event.keyCode == 53, !shifted {
+            if let input = source.firstResponder as? NSTextView, input.hasMarkedText() { return false }
+            return handleEscape(in: window, eventWindow: source)
+        }
+        guard let view = pdfView, view.window === window, let document = manager.document, view.document === document,
+              source === window || source === view.annotationPopoverWindow,
+              !(source.firstResponder is NSTextView), !(source.firstResponder is NSControl),
+              !view.isEditingAnnotation else { return false }
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if shifted {
+            guard key == "u", view.currentSelection == nil else { return false }
+            annotationTool = annotationTool.nextMarkupTool
+            return true
+        }
+        if event.keyCode == 36 || event.keyCode == 76 {
+            return editSelection(in: manager)
+        }
+        guard let key, let tool = AnnotationTool.allCases.first(where: { $0.shortcuts.contains(key) }) else { return false }
+        if let kind = tool.markupKind, view.createMarkupFromActiveSelection(kind: kind) { return true }
+        annotationTool = tool
+        return true
+    }
+
+    @discardableResult
+    func editSelection(in manager: PDFDocumentManager) -> Bool {
+        guard manager.selectedAnnotationIDs.count == 1, let selected = manager.selectedAnnotations().first,
+              !manager.isSavingAnnotation, !manager.updatingAnnotationIDs.contains(selected.id) else { return false }
+        if pdfView?.editIfVisible(selected) != true { manager.edit(annotation: selected) }
+        return true
+    }
+
+    func handleEscape(in window: NSWindow, eventWindow: NSWindow?) -> Bool {
+        guard window.attachedSheet == nil, let eventWindow else { return false }
+        if pdfView?.window === window, pdfView?.handleAnnotationEscape(in: eventWindow) == true { return true }
+        guard eventWindow === window else { return false }
+        if searchIsPresented { searchIsPresented = false; return true }
+        guard annotationTool != .selection, !(window.firstResponder is NSTextView) else { return false }
+        annotationTool = .selection
+        return true
     }
 
     func presentSearch() { searchIsPresented = true; searchFocusRequestID &+= 1 }
@@ -52,8 +106,7 @@ struct MainReaderPaneView: View {
     @Environment(ReaderChromeState.self) private var chromeState
     @Environment(PDFSearchController.self) private var searchController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @FocusState private var searchFieldIsFocused: Bool
-    @State private var escapeMonitor: Any?
+    @State private var readerKeyMonitor: Any?
     @State private var windowRef = WeakWindowRef()
 
     var body: some View {
@@ -63,7 +116,7 @@ struct MainReaderPaneView: View {
             .background(WindowAccessor { window in
                 guard windowRef.window !== window else { return }
                 windowRef.window = window
-                installEscapeMonitor()
+                installReaderKeyMonitor()
             })
             .alert("AnnotView", isPresented: Binding(get: { documentManager.errorMessage != nil }, set: { if !$0 { documentManager.errorMessage = nil } })) {
                 Button("OK", role: .cancel) {}
@@ -76,16 +129,12 @@ struct MainReaderPaneView: View {
                 guard let view = n.object as? AnnotationPDFView, view.document === documentManager.document else { return }
                 let hasSel = view.currentSelection.flatMap { s in s.pages.first.map { s.bounds(for: $0) } }
                     .map { $0.width > 0.01 && $0.height > 0.01 } ?? false
+                if !hasSel { view.hideSelectionToolbar() }
                 if chromeState.hasMarkupSelection != hasSel { chromeState.hasMarkupSelection = hasSel }
             }
             .onChange(of: documentManager.documentURL) { chromeState.hasMarkupSelection = false }
-            .onAppear { installEscapeMonitor() }
-            .onDisappear { removeEscapeMonitor() }
-            .onChange(of: searchController.query) { _, q in if q.trimmedNilIfEmpty == nil { searchController.reset() } }
-            .onChange(of: chromeState.searchIsPresented) { _, presented in
-                if presented { focusSearchField(selectAll: true) } else { searchFieldIsFocused = false; searchController.query = "" }
-            }
-            .onChange(of: chromeState.searchFocusRequestID) { _, _ in if chromeState.searchIsPresented { focusSearchField(selectAll: true) } }
+            .onAppear { installReaderKeyMonitor() }
+            .onDisappear { removeReaderKeyMonitor() }
     }
 
     @ViewBuilder
@@ -100,13 +149,26 @@ struct MainReaderPaneView: View {
                             .frame(height: 18).allowsHitTesting(false)
                     }
                     .overlay(alignment: .bottom) {
-                        GlassEffectContainer(spacing: 8) {
-                            VStack(spacing: 8) {
-                                if documentManager.externalFileChangeDetected { externalFileChangeBanner.transition(capsuleTransition) }
-                                if chromeState.searchIsPresented { searchBar.transition(capsuleTransition) }
+                        ZStack {
+                            if documentManager.externalFileChangeDetected || chromeState.searchIsPresented {
+                                VStack(spacing: 8) {
+                                    if documentManager.externalFileChangeDetected {
+                                        ExternalFileChangeBanner(documentManager: documentManager)
+                                            .transition(capsuleTransition)
+                                    }
+                                    if chromeState.searchIsPresented {
+                                        SearchBarView(
+                                            documentManager: documentManager,
+                                            chromeState: chromeState,
+                                            searchController: searchController,
+                                            windowRef: windowRef
+                                        )
+                                        .transition(capsuleTransition)
+                                    }
+                                }
+                                .padding([.horizontal, .bottom], 16)
                             }
                         }
-                        .padding([.horizontal, .bottom], 16)
                         .animation(capsuleAnimation(chromeState.searchIsPresented), value: chromeState.searchIsPresented)
                         .animation(capsuleAnimation(documentManager.externalFileChangeDetected), value: documentManager.externalFileChangeDetected)
                     }
@@ -135,14 +197,38 @@ struct MainReaderPaneView: View {
 
     private var capsuleTransition: AnyTransition {
         reduceMotion ? .opacity : .asymmetric(
-            insertion: .scale(scale: 0.94, anchor: .bottom).combined(with: .offset(y: 8)).combined(with: .opacity),
-            removal: .scale(scale: 0.96, anchor: .bottom).combined(with: .offset(y: 4)).combined(with: .opacity)
+            insertion: .offset(y: 10).combined(with: .opacity),
+            removal: .offset(y: 6).combined(with: .opacity)
         )
     }
 
-    private var searchBar: some View {
+    private func installReaderKeyMonitor() {
+        removeReaderKeyMonitor()
+        guard let targetWindow = windowRef.window else { return }
+        readerKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [chromeState, weak targetWindow, weak documentManager] event in
+            guard let targetWindow, let documentManager else { return event }
+            return chromeState.handleReaderKey(event, in: targetWindow, manager: documentManager) ? nil : event
+        }
+    }
+
+    private func removeReaderKeyMonitor() {
+        if let m = readerKeyMonitor { NSEvent.removeMonitor(m); readerKeyMonitor = nil }
+    }
+}
+
+/// Isolated search bar view so keystrokes and result-count updates do not invalidate `MainReaderPaneView` or `PDFKitPageView`.
+private struct SearchBarView: View {
+    let documentManager: PDFDocumentManager
+    let chromeState: ReaderChromeState
+    let searchController: PDFSearchController
+    let windowRef: WeakWindowRef
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var searchFieldIsFocused: Bool
+    @State private var focusSearchTask: Task<Void, Never>?
+
+    var body: some View {
         let iconTransition = ReaderMotion.transition(reduceMotion: reduceMotion, scale: 0.85)
-        return HStack(spacing: 6) {
+        HStack(spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                 TextField("Search PDF", text: Bindable(searchController).query)
@@ -202,52 +288,51 @@ struct MainReaderPaneView: View {
         }
         .padding(.horizontal, 10).frame(height: 36).glassEffect(.regular, in: Capsule()).fixedSize()
         .onAppear { focusSearchField(selectAll: true) }
+        .onDisappear {
+            focusSearchTask?.cancel(); focusSearchTask = nil
+            searchFieldIsFocused = false
+            searchController.query = ""
+            searchController.reset()
+        }
+        .onChange(of: searchController.query) { _, q in if q.trimmedNilIfEmpty == nil { searchController.reset() } }
+        .onChange(of: chromeState.searchFocusRequestID) { _, _ in
+            if chromeState.searchIsPresented { focusSearchField(selectAll: true) }
+        }
         .task(id: searchController.query) {
             guard searchController.query.trimmedNilIfEmpty != nil else { return }
             try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !searchController.isSearching, !searchController.hasCompletedSearch else { return }
             documentManager.performSearchAsync()
         }
     }
 
     private func focusSearchField(selectAll: Bool) {
-        searchFieldIsFocused = false
-        Task { @MainActor in
-            await Task.yield()
-            guard chromeState.searchIsPresented else { return }
-            searchFieldIsFocused = true
-            try? await Task.sleep(for: .milliseconds(50))
-            guard chromeState.searchIsPresented else { return }
-            if !searchFieldIsFocused { searchFieldIsFocused = true }
+        if searchFieldIsFocused {
             if selectAll, let editor = (windowRef.window ?? NSApp.keyWindow)?.firstResponder as? NSTextView, !editor.string.isEmpty {
                 editor.selectAll(nil)
             }
+            return
+        }
+        focusSearchTask?.cancel()
+        focusSearchTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, chromeState.searchIsPresented else { return }
+            searchFieldIsFocused = true
+            if selectAll {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled, chromeState.searchIsPresented else { return }
+                if let editor = (windowRef.window ?? NSApp.keyWindow)?.firstResponder as? NSTextView, !editor.string.isEmpty {
+                    editor.selectAll(nil)
+                }
+            }
         }
     }
+}
 
-    private func installEscapeMonitor() {
-        removeEscapeMonitor()
-        guard let targetWindow = windowRef.window else { return }
-        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [chromeState, weak targetWindow] event in
-            guard event.keyCode == 53, event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
-                  let targetWindow, event.window === targetWindow, targetWindow.attachedSheet == nil else { return event }
-            if chromeState.searchIsPresented {
-                Task { @MainActor in chromeState.searchIsPresented = false }
-                return nil
-            }
-            if chromeState.annotationTool != .selection, !(targetWindow.firstResponder is NSTextView) {
-                Task { @MainActor in chromeState.annotationTool = .selection }
-                return nil
-            }
-            return event
-        }
-    }
+private struct ExternalFileChangeBanner: View {
+    let documentManager: PDFDocumentManager
 
-    private func removeEscapeMonitor() {
-        if let m = escapeMonitor { NSEvent.removeMonitor(m); escapeMonitor = nil }
-    }
-
-    private var externalFileChangeBanner: some View {
+    var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.trianglehead.2.clockwise").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
             Text("This PDF was modified externally.").font(.system(size: 12)).lineLimit(1)
@@ -261,6 +346,28 @@ struct MainReaderPaneView: View {
 }
 
 extension AnnotationTool {
+    var shortcut: String {
+        switch self {
+        case .selection: "v"
+        case .insertText: "i"
+        case .highlight: "h"
+        case .underline: "u"
+        case .strikeout: "x"
+        case .note: "n"
+        }
+    }
+
+    var nextMarkupTool: AnnotationTool {
+        switch self {
+        case .highlight: .underline
+        case .underline: .strikeout
+        default: .highlight
+        }
+    }
+
+    var shortcuts: [String] { self == .note ? [shortcut, "s"] : [shortcut] }
+    var shortcutLabel: String { "\(label) (\(shortcuts.joined(separator: " / ").uppercased()))" }
+
     var label: String {
         switch self {
         case .selection: "Select"
@@ -314,12 +421,17 @@ private struct WindowAccessor: NSViewRepresentable {
     }
     func updateNSView(_ nsView: ObserverView, context: Context) {
         nsView.onWindowChange = onWindowChange
-        DispatchQueue.main.async { [weak nsView] in onWindowChange(nsView?.window) }
+        if nsView.lastReportedWindow !== nsView.window {
+            nsView.lastReportedWindow = nsView.window
+            DispatchQueue.main.async { [weak nsView] in onWindowChange(nsView?.window) }
+        }
     }
     final class ObserverView: NSView {
         var onWindowChange: (@MainActor (NSWindow?) -> Void)?
+        weak var lastReportedWindow: NSWindow?
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            lastReportedWindow = window
             let cb = onWindowChange
             DispatchQueue.main.async { [weak self] in cb?(self?.window) }
         }
@@ -341,7 +453,7 @@ struct AnnotationToolControlView: View {
                     if let icon = tool.toolbarIcon { Image(nsImage: icon) }
                     else { Image(tool.iconName, bundle: .module).resizable().scaledToFit().frame(width: tool.opticalIconSize, height: tool.opticalIconSize) }
                 }
-                .tag(tool).help(tool.label)
+                .tag(tool).help(tool.shortcutLabel)
             }
         }
         .labelStyle(.iconOnly)

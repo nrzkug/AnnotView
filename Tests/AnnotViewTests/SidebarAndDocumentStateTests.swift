@@ -107,6 +107,10 @@ struct SidebarAndDocumentStateTests {
         _ = cache.snapshot(annotations: items, annotationsRevision: 1, statusFilter: Annotation.Status.none)
         #expect(cache.buildCount == 2)
 
+        // Switching back to an already-computed filter within the same revision hits the per-filter cache.
+        _ = cache.snapshot(annotations: items, annotationsRevision: 1, statusFilter: nil)
+        #expect(cache.buildCount == 2)
+
         _ = cache.snapshot(annotations: items, annotationsRevision: 2, statusFilter: Annotation.Status.none)
         #expect(cache.buildCount == 3)
     }

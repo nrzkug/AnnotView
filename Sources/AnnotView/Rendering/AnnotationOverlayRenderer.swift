@@ -49,17 +49,21 @@ enum AnnotationOverlayRenderer {
         mutating func invalidate() { fill = nil; stroke = nil; width = -1; cap = nil; join = nil }
     }
 
-    private static func cachedNoteStamp(for color: Annotation.Color, ctmScale: CGFloat) -> CGImage? {
-        let tier: UInt32 = ctmScale > 2.25 ? 4 : 2
-        let key = (UInt32(UInt8(clamping: Int((color.red * 255).rounded()))) << 24)
+    private static let stampBitmapInfo: UInt32 = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+    private static func noteStampKey(for color: Annotation.Color, tier: UInt32) -> UInt32 {
+        (UInt32(UInt8(clamping: Int((color.red * 255).rounded()))) << 24)
             | (UInt32(UInt8(clamping: Int((color.green * 255).rounded()))) << 16)
             | (UInt32(UInt8(clamping: Int((color.blue * 255).rounded()))) << 8)
             | tier
+    }
+
+    private static func cachedNoteStamp(for color: Annotation.Color, key: UInt32, tier: UInt32) -> CGImage? {
         if let existing = noteStampCache.withLock({ $0[key]?.image }) { return existing }
         let scale = CGFloat(tier), pad: CGFloat = 1.0
         let px = Int(ceil((noteIconSize + pad * 2) * scale))
         guard let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: deviceRGBSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                                  space: deviceRGBSpace, bitmapInfo: stampBitmapInfo) else { return nil }
         ctx.scaleBy(x: scale, y: scale)
         drawNoteVector(in: CGRect(x: pad, y: pad, width: noteIconSize, height: noteIconSize), color: color, context: ctx)
         guard let image = ctx.makeImage() else { return nil }
@@ -67,89 +71,98 @@ enum AnnotationOverlayRenderer {
         return image
     }
 
-    static func draw(_ annotations: [Annotation], context: CGContext, dirtyRect: CGRect? = nil) {
+    static func draw(_ annotations: [Annotation], context: CGContext, dirtyRect: CGRect? = nil, isTransparentOverlay: Bool = false) {
         guard !annotations.isEmpty else { return }
         context.saveGState()
         defer { context.restoreGState() }
 
         let ctm = context.ctm
         let ctmScale = max(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d))
-        let hasHighlights = annotations.contains { $0.kind == .highlight }
-        let hasNonHighlights = annotations.contains { $0.kind != .highlight }
+        let noteTier: UInt32 = ctmScale > 2.25 ? 4 : 2
 
-        // Pass 1 (.multiply): all highlights without blend-mode thrashing.
-        if hasHighlights {
-            context.setBlendMode(.multiply)
-            var state = CGState(ctx: context)
-            for a in annotations where a.kind == .highlight {
-                if let dirtyRect, !visualBounds(for: a).intersects(dirtyRect) { continue }
-                state.setFill(a.color)
-                drawHighlight(a, context: context)
+        var enteredMultiply = false
+        var hasNonHighlights = false
+
+        // Pass 1: highlights.
+        // On a transparent overlay layer (rgba 0,0,0,0), `.normal` (NEON SIMD Source-Over) is
+        // bit-for-bit identical to `.multiply` whenever no two highlight quads overlap (including AA margin).
+        let useNormalForHighlights = isTransparentOverlay && highlightsAreAxisAlignedAndDisjoint(annotations, dirtyRect: dirtyRect)
+
+        var pass1State = CGState(ctx: context)
+        for a in annotations {
+            if a.kind != .highlight { hasNonHighlights = true; continue }
+            if let dirtyRect, !visualBounds(for: a).intersects(dirtyRect) { continue }
+            if !useNormalForHighlights && !enteredMultiply {
+                context.setBlendMode(.multiply)
+                enteredMultiply = true
             }
-            if hasNonHighlights { context.setBlendMode(.normal) }
+            pass1State.setFill(a.color)
+            drawHighlight(a, context: context)
         }
 
-        // Pass 2 (.normal): underlines, strikeouts, cached note stamps, ink strokes, carets.
-        if hasNonHighlights {
-            var state = CGState(ctx: context)
-            var setNoteInterp = false
-            for a in annotations where a.kind != .highlight {
-                if let dirtyRect, !visualBounds(for: a).intersects(dirtyRect) { continue }
-                let c = a.color
-                switch a.kind {
-                case .highlight: break
-                case .underline, .strikeout:
-                    drawTextMarkupFast(a, color: c, state: &state)
-                case .note:
-                    if !setNoteInterp { context.interpolationQuality = .low; setNoteInterp = true }
-                    let rect = noteIconRect(for: a)
-                    if let stamp = cachedNoteStamp(for: c, ctmScale: ctmScale) {
-                        context.draw(stamp, in: rect.insetBy(dx: -1, dy: -1))
-                    } else {
-                        drawNoteVector(in: rect, color: c, context: context)
-                        state.invalidate()
-                    }
-                case .ink:
-                    guard !a.inkStrokes.isEmpty else { continue }
-                    let w = max(0.75, a.strokeWidth)
-                    state.setStroke(c)
-                    state.setLine(width: w, cap: .round, join: .round)
-                    var hasPath = false, hasDots = false
-                    for stroke in a.inkStrokes {
-                        guard let first = stroke.first else { continue }
-                        if stroke.count == 1 { hasDots = true }
-                        else {
-                            context.move(to: first)
-                            for p in stroke.dropFirst() { context.addLine(to: p) }
-                            hasPath = true
-                        }
-                    }
-                    if hasPath { context.strokePath() }
-                    if hasDots {
-                        state.setFill(c)
-                        let r = w * 0.5
-                        for stroke in a.inkStrokes where stroke.count == 1 {
-                            context.fillEllipse(in: CGRect(x: stroke[0].x - r, y: stroke[0].y - r, width: w, height: w))
-                        }
-                    }
-                case .caret:
-                    let opaque = Annotation.Color(red: c.red, green: c.green, blue: c.blue, alpha: 1)
-                    state.setFill(opaque); state.setStroke(opaque); state.setLine(width: 0.6007)
-                    addCaretLeafSubpath(for: a, to: context)
-                    context.drawPath(using: .fillStroke)
+        // Pass 2 (.normal): underlines, strikeouts, cached native-BGRA note stamps, ink strokes, carets.
+        guard hasNonHighlights else { return }
+        if enteredMultiply { context.setBlendMode(.normal) }
+
+        var state = CGState(ctx: context)
+        var setNoteInterp = false
+        var lastStampKey: UInt32 = 0
+        var lastStampImage: CGImage?
+
+        for a in annotations where a.kind != .highlight {
+            if let dirtyRect, !visualBounds(for: a).intersects(dirtyRect) { continue }
+            let c = a.color
+            switch a.kind {
+            case .highlight: break
+            case .underline, .strikeout:
+                drawTextMarkupFast(a, color: c, state: &state)
+            case .note:
+                if !setNoteInterp { context.interpolationQuality = .low; setNoteInterp = true }
+                let rect = noteIconRect(for: a)
+                let key = noteStampKey(for: c, tier: noteTier)
+                let stamp: CGImage?
+                if key == lastStampKey, let cached = lastStampImage {
+                    stamp = cached
+                } else {
+                    stamp = cachedNoteStamp(for: c, key: key, tier: noteTier)
+                    if let stamp { lastStampKey = key; lastStampImage = stamp }
                 }
+                if let stamp {
+                    context.draw(stamp, in: rect.insetBy(dx: -1, dy: -1))
+                } else {
+                    drawNoteVector(in: rect, color: c, context: context)
+                    state.invalidate()
+                }
+            case .ink:
+                guard !a.inkStrokes.isEmpty else { continue }
+                let w = max(0.75, a.strokeWidth)
+                state.setStroke(c)
+                state.setLine(width: w, cap: .round, join: .round)
+                var hasPath = false, hasDots = false
+                for stroke in a.inkStrokes {
+                    guard let first = stroke.first else { continue }
+                    if stroke.count == 1 { hasDots = true }
+                    else {
+                        context.move(to: first)
+                        for p in stroke.dropFirst() { context.addLine(to: p) }
+                        hasPath = true
+                    }
+                }
+                if hasPath { context.strokePath() }
+                if hasDots {
+                    state.setFill(c)
+                    let r = w * 0.5
+                    for stroke in a.inkStrokes where stroke.count == 1 {
+                        context.fillEllipse(in: CGRect(x: stroke[0].x - r, y: stroke[0].y - r, width: w, height: w))
+                    }
+                }
+            case .caret:
+                let opaque = Annotation.Color(red: c.red, green: c.green, blue: c.blue, alpha: 1)
+                state.setFill(opaque); state.setStroke(opaque); state.setLine(width: 0.6007)
+                addCaretLeafSubpath(for: a, to: context)
+                context.drawPath(using: .fillStroke)
             }
         }
-    }
-
-    @inline(__always)
-    private static func markupSegment(_ pts: [CGPoint], at i: Int, kind: Annotation.Kind) -> (CGPoint, CGPoint) {
-        guard kind == .strikeout else { return (pts[i + 2], pts[i + 3]) }
-        let f: CGFloat = 3.0 / 7.0
-        return (
-            CGPoint(x: pts[i + 2].x + (pts[i].x - pts[i + 2].x) * f, y: pts[i + 2].y + (pts[i].y - pts[i + 2].y) * f),
-            CGPoint(x: pts[i + 3].x + (pts[i + 1].x - pts[i + 3].x) * f, y: pts[i + 3].y + (pts[i + 1].y - pts[i + 3].y) * f)
-        )
     }
 
     @inline(__always)
@@ -157,45 +170,98 @@ enum AnnotationOverlayRenderer {
         let pts = a.quadPoints
         guard pts.count >= 4 else { return }
         let tol: CGFloat = a.kind == .underline ? 0 : 1e-4
-        let allHoriz = stride(from: 0, through: pts.count - 4, by: 4).allSatisfy { i in
+        let count = pts.count
+        var i = 0
+        var hasSloped = false
+        while i &+ 3 < count {
             let (s, e) = markupSegment(pts, at: i, kind: a.kind)
-            return abs(s.y - e.y) <= tol
-        }
-        if allHoriz {
-            state.setFill(c)
-            for i in stride(from: 0, through: pts.count - 4, by: 4) {
-                let (s, e) = markupSegment(pts, at: i, kind: a.kind)
+            if abs(s.y - e.y) <= tol {
+                state.setFill(c)
                 state.ctx.fill(CGRect(x: min(s.x, e.x), y: s.y - 0.5, width: abs(e.x - s.x), height: 1.0))
+            } else {
+                if !hasSloped {
+                    state.setStroke(c)
+                    state.setLine(width: 1, cap: .butt)
+                    hasSloped = true
+                }
+                state.ctx.move(to: s); state.ctx.addLine(to: e)
             }
-            return
+            i &+= 4
         }
-        state.setStroke(c)
-        state.setLine(width: 1, cap: .butt)
-        for i in stride(from: 0, through: pts.count - 4, by: 4) {
-            let (s, e) = markupSegment(pts, at: i, kind: a.kind)
-            state.ctx.move(to: s); state.ctx.addLine(to: e)
+        if hasSloped { state.ctx.strokePath() }
+    }
+
+    /// Returns true if all visible highlights consist exclusively of axis-aligned quads/rects
+    /// that are pairwise disjoint with a 0.5pt anti-aliasing margin.
+    private static func highlightsAreAxisAlignedAndDisjoint(_ annotations: [Annotation], dirtyRect: CGRect?) -> Bool {
+        var rects: [CGRect] = []
+        rects.reserveCapacity(16)
+        for a in annotations where a.kind == .highlight {
+            if let dirtyRect, !visualBounds(for: a).intersects(dirtyRect) { continue }
+            let pts = a.quadPoints
+            let count = pts.count
+            if count >= 4 {
+                var i = 0
+                while i &+ 3 < count {
+                    let p0 = pts[i], p1 = pts[i &+ 1], p2 = pts[i &+ 2], p3 = pts[i &+ 3]
+                    guard p0.y == p1.y && p2.y == p3.y && p0.x == p2.x && p1.x == p3.x else { return false }
+                    rects.append(CGRect(x: min(p0.x, p1.x), y: min(p0.y, p2.y), width: abs(p1.x - p0.x), height: abs(p0.y - p2.y)))
+                    i &+= 4
+                }
+            } else if isValidFallbackRect(a.bounds) {
+                rects.append(a.bounds)
+            }
         }
-        state.ctx.strokePath()
+        guard rects.count > 1 else { return true }
+        rects.sort { $0.minY < $1.minY }
+        let margin: CGFloat = 0.5
+        for i in 0..<(rects.count - 1) {
+            let a = rects[i]
+            let aMaxY = a.maxY + margin
+            let aMinX = a.minX - margin
+            let aMaxX = a.maxX + margin
+            var j = i &+ 1
+            while j < rects.count {
+                let b = rects[j]
+                if b.minY >= aMaxY { break }
+                if b.minX < aMaxX && b.maxX > aMinX { return false }
+                j &+= 1
+            }
+        }
+        return true
     }
 
     @inline(__always)
     private static func drawHighlight(_ a: Annotation, context: CGContext) {
         let pts = a.quadPoints
-        if pts.count >= 4 {
-            let aligned = stride(from: 0, through: pts.count - 4, by: 4).allSatisfy { i in
-                pts[i].y == pts[i + 1].y && pts[i + 2].y == pts[i + 3].y && pts[i].x == pts[i + 2].x && pts[i + 1].x == pts[i + 3].x
-            }
-            if aligned {
-                for i in stride(from: 0, through: pts.count - 4, by: 4) {
-                    let p0 = pts[i], p1 = pts[i + 1], p2 = pts[i + 2]
+        let count = pts.count
+        if count >= 4 {
+            var i = 0
+            var hasNonAligned = false
+            while i &+ 3 < count {
+                let p0 = pts[i], p1 = pts[i &+ 1], p2 = pts[i &+ 2], p3 = pts[i &+ 3]
+                if p0.y == p1.y && p2.y == p3.y && p0.x == p2.x && p1.x == p3.x {
                     context.fill(CGRect(x: min(p0.x, p1.x), y: min(p0.y, p2.y), width: abs(p1.x - p0.x), height: abs(p0.y - p2.y)))
+                } else {
+                    hasNonAligned = true
+                    context.addLines(between: [p0, p1, p3, p2])
+                    context.closePath()
                 }
-                return
+                i &+= 4
             }
-            if addHighlightQuads(for: a, to: context) { context.fillPath(using: .evenOdd) }
+            if hasNonAligned { context.fillPath(using: .evenOdd) }
             return
         }
         if isValidFallbackRect(a.bounds) { context.fill(a.bounds) }
+    }
+
+    @inline(__always)
+    private static func markupSegment(_ pts: [CGPoint], at i: Int, kind: Annotation.Kind) -> (CGPoint, CGPoint) {
+        guard kind == .strikeout else { return (pts[i + 2], pts[i + 3]) }
+        return (
+            PDFMarkupQuad.strikeoutPoint(bottom: pts[i + 2], top: pts[i]),
+            PDFMarkupQuad.strikeoutPoint(bottom: pts[i + 3], top: pts[i + 1])
+        )
     }
 
     private static func drawNoteVector(in r: CGRect, color c: Annotation.Color, context: CGContext) {
@@ -250,6 +316,70 @@ enum AnnotationOverlayRenderer {
 
     static func drawSelection(for a: Annotation, context: CGContext) {
         drawOutline(for: a, context: context, strokeAlpha: 1, fillAlpha: 0.16, lineWidth: 1.2, noteInset: 2, caretInset: 2.5, inkInset: 2.5, markerRadius: 3, fillMarkers: true)
+    }
+
+    struct OutlineStyle {
+        let path: CGPath
+        let strokeColor: CGColor
+        let fillColor: CGColor?
+        let lineWidth: CGFloat
+    }
+
+    static func outlineStyle(for a: Annotation, isSelection: Bool, transform: CGAffineTransform) -> OutlineStyle? {
+        let strokeAlpha: CGFloat = isSelection ? 1 : 0.8
+        let fillAlpha: CGFloat = isSelection ? 0.16 : 0.08
+        let baseLineWidth: CGFloat = isSelection ? 1.2 : 0.8
+        let noteInset: CGFloat = isSelection ? 2 : 1.5
+        let caretInset: CGFloat = isSelection ? 2.5 : 2
+        let inkInset: CGFloat = isSelection ? 2.5 : 2
+        let markerRadius: CGFloat = isSelection ? 3 : 2.5
+        let fillMarkers = isSelection
+
+        let pagePath = CGMutablePath()
+        var fills = false
+        func addRounded(_ rect: CGRect, radius: CGFloat, fill: Bool) -> Bool {
+            guard !rect.isEmpty else { return false }
+            let r = min(radius, min(rect.width, rect.height) * 0.5)
+            pagePath.addRoundedRect(in: rect, cornerWidth: r, cornerHeight: r)
+            fills = fill
+            return true
+        }
+        let hasGeometry: Bool
+        switch a.kind {
+        case .note:
+            hasGeometry = addRounded(noteIconRect(for: a).insetBy(dx: -noteInset, dy: -noteInset), radius: markerRadius, fill: fillMarkers)
+        case .caret:
+            hasGeometry = addRounded(caretMarkerRect(for: a).insetBy(dx: -caretInset, dy: -caretInset), radius: markerRadius, fill: fillMarkers)
+        case .ink:
+            hasGeometry = addRounded((a.cachedInkBounds ?? a.bounds).insetBy(dx: -inkInset, dy: -inkInset), radius: 3, fill: true)
+        default:
+            let pts = a.quadPoints
+            if pts.count >= 4 {
+                for i in stride(from: 0, through: pts.count - 4, by: 4) {
+                    pagePath.addLines(between: [pts[i], pts[i + 1], pts[i + 3], pts[i + 2]])
+                    pagePath.closeSubpath()
+                }
+                fills = true
+                hasGeometry = true
+            } else if isValidFallbackRect(a.bounds) {
+                pagePath.addRect(a.bounds)
+                fills = true
+                hasGeometry = true
+            } else {
+                hasGeometry = false
+            }
+        }
+        guard hasGeometry else { return nil }
+        var t = transform
+        guard let transformed = pagePath.copy(using: &t) else { return nil }
+        let scale = max(hypot(transform.a, transform.b), hypot(transform.c, transform.d))
+        let accent = NSColor.controlAccentColor
+        return OutlineStyle(
+            path: transformed,
+            strokeColor: accent.withAlphaComponent(strokeAlpha).cgColor,
+            fillColor: fills ? accent.withAlphaComponent(fillAlpha).cgColor : nil,
+            lineWidth: max(0.5, baseLineWidth * scale)
+        )
     }
 
     private static func drawOutline(

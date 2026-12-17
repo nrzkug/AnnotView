@@ -3,7 +3,9 @@ import SwiftUI
 
 struct AnnotationPreviewConfiguration {
     var annotation: Annotation
+    var presentationID = UUID()
     var startEditing: Bool
+    var deleteOnCancel = false
     var editRequestID: Int = 0
     let onSave: @MainActor (String) async -> Bool
     let onUpdateStatus: @MainActor (Annotation.Status) async -> Bool
@@ -11,6 +13,7 @@ struct AnnotationPreviewConfiguration {
     let onPin: @MainActor () -> Void
     let onStatusMenuTracking: @MainActor (Bool) -> Void
     var onEditingChanged: @MainActor (Bool) -> Void = { _ in }
+    var onDiscardCreated: (@MainActor () -> Void)? = nil
     let onDismiss: @MainActor () -> Void
 }
 
@@ -23,6 +26,7 @@ final class AnnotationPreviewModel {
         let onSave: @MainActor (String) async -> Bool
     }
 
+    var cancelRequestID = 0
     var configuration: AnnotationPreviewConfiguration
     @ObservationIgnored private(set) var pendingEdit: PendingEdit?
 
@@ -38,7 +42,7 @@ struct AnnotationPreviewSwapView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             AnnotationPopoverView(model: model, initialConfig: model.configuration)
-                .id(model.configuration.annotation.id)
+                .id(model.configuration.presentationID)
                 .transition(reduceMotion ? .identity : .opacity)
         }
         .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: model.configuration.annotation.id)
@@ -55,6 +59,7 @@ struct AnnotationPopoverView: View {
     @State private var isUpdatingStatus = false
     @State private var copied = false
     @State private var fullTextHeight: CGFloat?
+    @State private var formattedDateText: String
     @State private var hoveringStatus = false
     @State private var menuTarget = AnnotationStatusMenuTarget()
     @State private var statusAnchorView: NSView?
@@ -77,6 +82,7 @@ struct AnnotationPopoverView: View {
         _status = State(initialValue: initialConfig.annotation.status)
         _isEditing = State(initialValue: initialConfig.startEditing)
         _draft = State(initialValue: contents)
+        _formattedDateText = State(initialValue: Self.formatDate(initialConfig.annotation.createdDate))
     }
 
     private var headerActionsTransition: AnyTransition {
@@ -97,7 +103,9 @@ struct AnnotationPopoverView: View {
             commentText = normalized
             if !isEditing || draft.trimmingCharacters(in: .whitespacesAndNewlines) == prev { draft = normalized }
         }
+        .onChange(of: model.cancelRequestID) { _, _ in if isEditing { cancelEditing() } }
         .onChange(of: config.editRequestID) { _, _ in beginEditing() }
+        .onChange(of: annotation.createdDate) { _, next in formattedDateText = Self.formatDate(next) }
     }
 
     private var header: some View {
@@ -106,7 +114,7 @@ struct AnnotationPopoverView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(annotation.author?.trimmedNilIfEmpty ?? "Unknown author")
                     .font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
-                Text(dateText)
+                Text(formattedDateText)
                     .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
             }
             .frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
@@ -164,7 +172,7 @@ struct AnnotationPopoverView: View {
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .background(MenuAnchorView(view: $statusAnchorView))
         }
-        .buttonStyle(PressSinkButtonStyle()).fixedSize()
+        .buttonStyle(PressSinkButtonStyle(fixedWidth: 84)).fixedSize()
         .disabled(isSaving || isUpdatingStatus).opacity((isSaving || isUpdatingStatus) ? 0.55 : 1)
         .animation(ReaderMotion.hover(hoveringStatus, reduceMotion: reduceMotion), value: hoveringStatus)
         .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: isSaving || isUpdatingStatus)
@@ -197,7 +205,11 @@ struct AnnotationPopoverView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .topLeading) {
             commentTextView.padding(.horizontal, 14).hidden().accessibilityHidden(true)
-                .onGeometryChange(for: CGFloat.self, of: \.size.height) { fullTextHeight = $0 }
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { measured in
+                    let needsScroll = measured > Self.maxCommentHeight + 0.5
+                    let wasScrolling = (fullTextHeight ?? Self.measuredTextHeight(displayText)) > Self.maxCommentHeight + 0.5
+                    if needsScroll != wasScrolling || fullTextHeight != nil { fullTextHeight = measured }
+                }
         }
     }
 
@@ -219,8 +231,8 @@ struct AnnotationPopoverView: View {
             .disabled(isSaving)
     }
 
-    private var dateText: String {
-        guard let date = annotation.createdDate, Calendar.current.component(.year, from: date) >= 1980 else { return "No date" }
+    private static func formatDate(_ date: Date?) -> String {
+        guard let date, Calendar.current.component(.year, from: date) >= 1980 else { return "No date" }
         return date.formatted(date: .abbreviated, time: .shortened).replacingOccurrences(of: " at ", with: " · ")
     }
 
@@ -232,7 +244,13 @@ struct AnnotationPopoverView: View {
     private func cancelEditing() {
         guard !isSaving else { return }
         model.updatePendingEdit(nil)
-        if commentText.isEmpty { config.onEditingChanged(false); config.onDismiss(); return }
+        if commentText.isEmpty {
+            let discard = config.deleteOnCancel ? config.onDiscardCreated : nil
+            config.onEditingChanged(false)
+            config.onDismiss()
+            discard?()
+            return
+        }
         draft = commentText; isEditing = false; config.onEditingChanged(false)
     }
 
@@ -245,8 +263,8 @@ struct AnnotationPopoverView: View {
             isSaving = false
             if saved {
                 commentText = next
-                if next.isEmpty { config.onEditingChanged(false); config.onDismiss() }
-                else { isEditing = false; config.onEditingChanged(false) }
+                config.onEditingChanged(false)
+                config.onDismiss()
             } else {
                 syncPendingEdit(draft)
             }
@@ -279,12 +297,17 @@ struct AnnotationPopoverView: View {
         return max(84, 63 + ceil(min(measuredTextHeight(t.isEmpty ? " " : t), maxCommentHeight)))
     }
 
+    private static let textMeasurementAttributes: [NSAttributedString.Key: Any] = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = textLineSpacing
+        return [.font: NSFont.systemFont(ofSize: textFontSize), .paragraphStyle: style]
+    }()
+
     static func measuredTextHeight(_ text: String) -> CGFloat {
-        let style = NSMutableParagraphStyle(); style.lineSpacing = textLineSpacing
-        return (text as NSString).boundingRect(
+        (text as NSString).boundingRect(
             with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: NSFont.systemFont(ofSize: textFontSize), .paragraphStyle: style]
+            attributes: textMeasurementAttributes
         ).height
     }
 }
@@ -326,16 +349,27 @@ private final class InlineCommentTextView: NSTextView {
     override func becomeFirstResponder() -> Bool { notify(super.becomeFirstResponder()) }
     override func resignFirstResponder() -> Bool { notify(super.resignFirstResponder()) }
     private func notify(_ ok: Bool) -> Bool {
-        if ok { NotificationCenter.default.post(name: .annotViewFirstResponderDidChange, object: self) }
+        if ok {
+            DispatchQueue.main.async { [weak self] in
+                NotificationCenter.default.post(name: .annotViewFirstResponderDidChange, object: self)
+            }
+        }
         return ok
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil, !didFocus else { return }
+        guard window != nil else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .annotViewFirstResponderDidChange, object: nil)
+            }
+            return
+        }
+        guard !didFocus else { return }
         didFocus = true
         DispatchQueue.main.async { [weak self] in
             guard let self, let w = self.window else { return }
+            w.makeKey()
             w.makeFirstResponder(self)
             self.setSelectedRange(NSRange(location: (self.string as NSString).length, length: 0))
         }
@@ -344,7 +378,7 @@ private final class InlineCommentTextView: NSTextView {
     override func cancelOperation(_ sender: Any?) { onCancel?() }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 36 || event.keyCode == 76 {
+        if !hasMarkedText(), event.keyCode == 36 || event.keyCode == 76 {
             if event.modifierFlags.contains(.command) { onSubmit?(); return }
             if event.modifierFlags.contains(.shift) { insertNewlineIgnoringFieldEditor(nil); return }
         }
@@ -393,11 +427,14 @@ private struct InlineCommentEditor: NSViewRepresentable {
         tv.textContainer?.containerSize = NSSize(width: w, height: .greatestFiniteMagnitude)
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: InlineCommentEditor
+        private let textUndoManager = UndoManager()
         init(_ parent: InlineCommentEditor) { self.parent = parent }
         func textDidChange(_ notification: Notification) {
             if let tv = notification.object as? NSTextView { parent.text = tv.string }
         }
+        func undoManager(for view: NSTextView) -> UndoManager? { textUndoManager }
     }
 }

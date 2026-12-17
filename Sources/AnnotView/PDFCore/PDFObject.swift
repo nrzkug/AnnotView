@@ -184,54 +184,70 @@ enum PDFDate {
         return cal
     }()
 
+    static func parse(_ data: Data) -> Date? {
+        guard !data.isEmpty else { return nil }
+        return data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            if bytes.count >= 2 && ((bytes[0] == 0xFE && bytes[1] == 0xFF) || (bytes[0] == 0xFF && bytes[1] == 0xFE)) {
+                return parse(PDFTextString.decode(data))
+            }
+            if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+                return parseUTF8Bytes(UnsafeBufferPointer(rebasing: bytes[3...]))
+            }
+            return parseUTF8Bytes(bytes)
+        }
+    }
+
     static func parse(_ raw: String) -> Date? {
         var mutable = raw
-        return mutable.withUTF8 { utf8 in
-            guard let base = utf8.baseAddress, !utf8.isEmpty else { return nil }
-            var idx = 0, end = utf8.count
-            func isWS(_ b: UInt8) -> Bool { b == 0x20 || (b >= 0x09 && b <= 0x0D) }
-            while idx < end && isWS(base[idx]) { idx &+= 1 }
-            while end > idx && isWS(base[end &- 1]) { end &-= 1 }
-            guard idx < end else { return nil }
-            if idx + 1 < end, (base[idx] == 0x44 || base[idx] == 0x64), base[idx + 1] == 0x3A { idx += 2 }
+        return mutable.withUTF8 { parseUTF8Bytes($0) }
+    }
 
-            func readDigits(_ count: Int) -> Int? {
-                guard idx + count <= end else { return nil }
-                var val = 0
-                for off in 0..<count {
-                    let b = base[idx + off]
-                    guard b >= 0x30 && b <= 0x39 else { return nil }
-                    val = val * 10 + Int(b - 0x30)
-                }
-                idx += count
-                return val
+    private static func parseUTF8Bytes(_ utf8: UnsafeBufferPointer<UInt8>) -> Date? {
+        guard let base = utf8.baseAddress, !utf8.isEmpty else { return nil }
+        var idx = 0, end = utf8.count
+        func isWS(_ b: UInt8) -> Bool { b == 0x20 || (b >= 0x09 && b <= 0x0D) }
+        while idx < end && isWS(base[idx]) { idx &+= 1 }
+        while end > idx && isWS(base[end &- 1]) { end &-= 1 }
+        guard idx < end else { return nil }
+        if idx + 1 < end, (base[idx] == 0x44 || base[idx] == 0x64), base[idx + 1] == 0x3A { idx += 2 }
+
+        func readDigits(_ count: Int) -> Int? {
+            guard idx + count <= end else { return nil }
+            var val = 0
+            for off in 0..<count {
+                let b = base[idx + off]
+                guard b >= 0x30 && b <= 0x39 else { return nil }
+                val = val * 10 + Int(b - 0x30)
             }
-
-            guard let year = readDigits(4) else { return nil }
-            let month = readDigits(2) ?? 1, day = readDigits(2) ?? 1
-            let hour = readDigits(2) ?? 0, minute = readDigits(2) ?? 0, second = readDigits(2) ?? 0
-            guard (1...12).contains(month), (1...31).contains(day),
-                  (0...23).contains(hour), (0...59).contains(minute), (0...60).contains(second) else { return nil }
-
-            var tzOffset = 0
-            if idx < end {
-                let s = base[idx]
-                if s == 0x2B || s == 0x2D {
-                    idx += 1
-                    let tzHour = readDigits(2) ?? 0
-                    if idx < end && (base[idx] == 0x27 || base[idx] == 0x3A) { idx += 1 }
-                    tzOffset = (s == 0x2B ? 1 : -1) * (tzHour * 3600 + (readDigits(2) ?? 0) * 60)
-                }
-            }
-            // Howard Hinnant's civil-to-days
-            let y = year - (month <= 2 ? 1 : 0)
-            let era = (y >= 0 ? y : y - 399) / 400
-            let yoe = y - era * 400
-            let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
-            let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-            let total = Int64(days) * 86_400 + Int64(hour * 3_600 + minute * 60 + min(second, 59) - tzOffset)
-            return Date(timeIntervalSince1970: TimeInterval(total))
+            idx += count
+            return val
         }
+
+        guard let year = readDigits(4) else { return nil }
+        let month = readDigits(2) ?? 1, day = readDigits(2) ?? 1
+        let hour = readDigits(2) ?? 0, minute = readDigits(2) ?? 0, second = readDigits(2) ?? 0
+        guard (1...12).contains(month), (1...31).contains(day),
+              (0...23).contains(hour), (0...59).contains(minute), (0...60).contains(second) else { return nil }
+
+        var tzOffset = 0
+        if idx < end {
+            let s = base[idx]
+            if s == 0x2B || s == 0x2D {
+                idx += 1
+                let tzHour = readDigits(2) ?? 0
+                if idx < end && (base[idx] == 0x27 || base[idx] == 0x3A) { idx += 1 }
+                tzOffset = (s == 0x2B ? 1 : -1) * (tzHour * 3600 + (readDigits(2) ?? 0) * 60)
+            }
+        }
+        // Howard Hinnant's civil-to-days
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+        let total = Int64(days) * 86_400 + Int64(hour * 3_600 + minute * 60 + min(second, 59) - tzOffset)
+        return Date(timeIntervalSince1970: TimeInterval(total))
     }
 
     static func format(_ date: Date) -> String {
@@ -263,6 +279,36 @@ enum PDFSerializer {
         guard value.isFinite else { return "0" }
         let v = abs(value) < 1e-9 ? 0.0 : value
         if v == v.rounded() && abs(v) < 1e15 { return String(Int64(v)) }
+        if abs(v) < 1_000_000_000.0 {
+            let intScaled = Int64((v * 1_000_000.0).rounded(.toNearestOrEven))
+            if intScaled == 0 { return "0" }
+            let negative = intScaled < 0
+            let absScaled = negative ? UInt64(bitPattern: -intScaled) : UInt64(bitPattern: intScaled)
+            let whole = absScaled / 1_000_000
+            var frac = absScaled % 1_000_000
+            if frac == 0 { return negative ? "-\(whole)" : "\(whole)" }
+            var buf: [UInt8] = []
+            buf.reserveCapacity(20)
+            if negative { buf.append(0x2D) }
+            if whole == 0 {
+                buf.append(0x30)
+            } else {
+                var w = whole
+                let wholeStart = buf.count
+                while w > 0 { buf.append(UInt8(0x30 &+ (w % 10))); w /= 10 }
+                buf[wholeStart..<buf.count].reverse()
+            }
+            buf.append(0x2E)
+            var digits = 6
+            while frac % 10 == 0 { frac /= 10; digits &-= 1 }
+            let fracStart = buf.count
+            for _ in 0..<digits {
+                buf.append(UInt8(0x30 &+ (frac % 10)))
+                frac /= 10
+            }
+            buf[fracStart..<buf.count].reverse()
+            return String(decoding: buf, as: UTF8.self)
+        }
         var s = String(format: "%.6f", v)
         if s.contains(".") {
             while s.last == "0" { s.removeLast() }
@@ -273,26 +319,42 @@ enum PDFSerializer {
 
     static func appendName(_ name: String, to out: inout Data) {
         out.append(0x2F)
-        for b in name.utf8 {
-            if b < 0x21 || b > 0x7E || b == 0x23 || PDFByteLexer.isDelimiter(b) {
-                out.append(contentsOf: [0x23, hexDigits[Int(b >> 4)], hexDigits[Int(b & 0x0F)]])
-            } else {
-                out.append(b)
+        var s = name
+        s.withUTF8 { utf8 in
+            guard let base = utf8.baseAddress else { return }
+            var runStart = 0
+            for i in 0..<utf8.count {
+                let b = base[i]
+                if b < 0x21 || b > 0x7E || b == 0x23 || PDFByteLexer.isDelimiter(b) {
+                    if i > runStart { out.append(base.advanced(by: runStart), count: i - runStart) }
+                    out.append(contentsOf: [0x23, hexDigits[Int(b >> 4)], hexDigits[Int(b & 0x0F)]])
+                    runStart = i &+ 1
+                }
             }
+            if runStart < utf8.count { out.append(base.advanced(by: runStart), count: utf8.count - runStart) }
         }
     }
 
     static func appendLiteralString(_ data: Data, to out: inout Data) {
         out.append(0x28)
-        for b in data {
-            switch b {
-            case 0x5C, 0x28, 0x29: out.append(contentsOf: [0x5C, b])
-            case 0x0A: out.append(contentsOf: [0x5C, 0x6E])
-            case 0x0D: out.append(contentsOf: [0x5C, 0x72])
-            case 0x09: out.append(contentsOf: [0x5C, 0x74])
-            case 0x20...0x7E: out.append(b)
-            default: out.append(contentsOf: [0x5C, 0x30 + ((b >> 6) & 7), 0x30 + ((b >> 3) & 7), 0x30 + (b & 7)])
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let count = raw.count
+            var runStart = 0
+            for i in 0..<count {
+                let b = base[i]
+                if b >= 0x20 && b <= 0x7E && b != 0x5C && b != 0x28 && b != 0x29 { continue }
+                if i > runStart { out.append(base.advanced(by: runStart), count: i - runStart) }
+                switch b {
+                case 0x5C, 0x28, 0x29: out.append(contentsOf: [0x5C, b])
+                case 0x0A: out.append(contentsOf: [0x5C, 0x6E])
+                case 0x0D: out.append(contentsOf: [0x5C, 0x72])
+                case 0x09: out.append(contentsOf: [0x5C, 0x74])
+                default: out.append(contentsOf: [0x5C, 0x30 + ((b >> 6) & 7), 0x30 + ((b >> 3) & 7), 0x30 + (b & 7)])
+                }
+                runStart = i &+ 1
             }
+            if runStart < count { out.append(base.advanced(by: runStart), count: count - runStart) }
         }
         out.append(0x29)
     }

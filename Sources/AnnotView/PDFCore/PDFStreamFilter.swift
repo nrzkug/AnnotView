@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 /// Pure-Swift PDF stream filter decoder & Flate encoder (ISO 32000-1 §7.4).
@@ -47,23 +48,63 @@ enum PDFStreamFilter {
 
     static func flateDecode(_ data: Data) throws -> Data {
         guard !data.isEmpty else { return Data() }
-        var deflateStart = 0
-        if data.count >= 2 {
-            let cmf = data[data.startIndex], flg = data[data.startIndex + 1]
-            if (cmf & 0x0F) == 8 && (cmf >> 4) <= 7 && ((Int(cmf) << 8) + Int(flg)) % 31 == 0 {
-                deflateStart = (flg & 0x20) != 0 ? 6 : 2
+        return try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return Data() }
+            let count = raw.count
+            var deflateStart = 0
+            if count >= 2 {
+                let cmf = base[0], flg = base[1]
+                if (cmf & 0x0F) == 8 && (cmf >> 4) <= 7 && ((Int(cmf) << 8) + Int(flg)) % 31 == 0 {
+                    deflateStart = (flg & 0x20) != 0 ? 6 : 2
+                }
             }
+            if deflateStart > 0 && deflateStart < count {
+                let len = count - deflateStart
+                if let decoded = inflateRaw(base.advanced(by: deflateStart), count: len) { return decoded }
+                if len > 4, let decoded = inflateRaw(base.advanced(by: deflateStart), count: len - 4) { return decoded }
+            }
+            if let decoded = inflateRaw(base, count: count) { return decoded }
+            throw PDFCoreError.streamDecodeFailed("zlib inflate failed")
         }
-        if deflateStart > 0 && deflateStart < data.count {
-            let stripped = data.subdata(in: (data.startIndex + deflateStart)..<data.endIndex)
-            if let decoded = try? (stripped as NSData).decompressed(using: .zlib) as Data { return decoded }
-            if stripped.count > 4,
-               let decoded = try? (stripped.dropLast(4) as NSData).decompressed(using: .zlib) as Data { return decoded }
+    }
+
+    private static func inflateRaw(_ src: UnsafePointer<UInt8>, count: Int) -> Data? {
+        guard count > 0 else { return Data() }
+        let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { dummyDst.deallocate() }
+        var stream = compression_stream(
+            dst_ptr: dummyDst, dst_size: 0,
+            src_ptr: src, src_size: count,
+            state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            return nil
         }
-        do {
-            return try (data as NSData).decompressed(using: .zlib) as Data
-        } catch {
-            throw PDFCoreError.streamDecodeFailed("zlib inflate failed: \(error.localizedDescription)")
+        defer { compression_stream_destroy(&stream) }
+
+        let chunkSize = max(4_096, min(65_536, count * 4))
+        let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { scratch.deallocate() }
+
+        var output = Data(capacity: max(256, min(count * 3, 262_144)))
+        stream.src_ptr = src
+        stream.src_size = count
+
+        while true {
+            stream.dst_ptr = scratch
+            stream.dst_size = chunkSize
+            let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+            let produced = chunkSize - stream.dst_size
+            if produced > 0 { output.append(scratch, count: produced) }
+            switch status {
+            case COMPRESSION_STATUS_END:
+                return output
+            case COMPRESSION_STATUS_OK:
+                if produced == 0 && stream.src_size == 0 { return output }
+                continue
+            default:
+                return nil
+            }
         }
     }
 
@@ -77,11 +118,30 @@ enum PDFStreamFilter {
         var out = Data(capacity: 2 + deflated.count + 4)
         out.append(contentsOf: [0x78, 0x9C])
         out.append(deflated)
-        var s1: UInt32 = 1, s2: UInt32 = 0
-        for b in data { s1 = (s1 + UInt32(b)) % 65521; s2 = (s2 + s1) % 65521 }
-        let adler = (s2 << 16) | s1
+        let adler = adler32(data)
         out.append(contentsOf: [UInt8((adler >> 24) & 0xFF), UInt8((adler >> 16) & 0xFF), UInt8((adler >> 8) & 0xFF), UInt8(adler & 0xFF)])
         return out
+    }
+
+    private static func adler32(_ data: Data) -> UInt32 {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 1 }
+            var s1: UInt32 = 1, s2: UInt32 = 0
+            var i = 0, remaining = raw.count
+            while remaining > 0 {
+                let chunk = min(remaining, 5_552)
+                let end = i &+ chunk
+                while i < end {
+                    s1 &+= UInt32(base[i])
+                    s2 &+= s1
+                    i &+= 1
+                }
+                s1 %= 65_521
+                s2 %= 65_521
+                remaining &-= chunk
+            }
+            return (s2 << 16) | s1
+        }
     }
 
     // MARK: - ASCIIHexDecode & ASCII85Decode
@@ -239,42 +299,85 @@ enum PDFStreamFilter {
         let rowBytes = (columns * colors * bpc + 7) / 8
         guard rowBytes > 0, !data.isEmpty else { return Data() }
 
-        let src = Array(data)
-        var out: [UInt8] = []
-        out.reserveCapacity((src.count / (rowBytes + 1) + 1) * rowBytes)
-        var prevRow = [UInt8](repeating: 0, count: rowBytes)
-        var currRow = [UInt8](repeating: 0, count: rowBytes)
-        var offset = 0
+        let srcCount = data.count
+        let maxOutBytes = (srcCount / (rowBytes + 1) + 1) * rowBytes
+        var out = Data(count: maxOutBytes)
+        var outLen = 0
 
-        while offset < src.count {
-            let filterType = src[offset]; offset += 1
-            let avail = min(rowBytes, src.count - offset)
-            guard avail > 0 else { break }
-            guard filterType <= 4 else {
-                throw PDFCoreError.streamDecodeFailed("Unknown PNG predictor filter type \(filterType)")
-            }
-            for i in 0..<avail {
-                let raw = src[offset + i]
-                let a = i >= bpp ? Int(currRow[i - bpp]) : 0
-                let b = Int(prevRow[i])
-                let c = i >= bpp ? Int(prevRow[i - bpp]) : 0
-                let pred: UInt8
-                switch filterType {
-                case 0: pred = 0
-                case 1: pred = UInt8(a)
-                case 2: pred = UInt8(b)
-                case 3: pred = UInt8((a + b) >> 1)
-                default:
-                    let p = a + b - c
-                    let pa = abs(p - a), pb = abs(p - b), pc = abs(p - c)
-                    pred = UInt8(pa <= pb && pa <= pc ? a : (pb <= pc ? b : c))
+        try data.withUnsafeBytes { rawSrc in
+            guard let src = rawSrc.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            try out.withUnsafeMutableBytes { rawDst in
+                guard let dst = rawDst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                var offset = 0
+                var prevRowStart = -1
+
+                while offset < srcCount {
+                    let filterType = src[offset]; offset &+= 1
+                    let avail = min(rowBytes, srcCount - offset)
+                    guard avail > 0 else { break }
+                    guard filterType <= 4 else {
+                        throw PDFCoreError.streamDecodeFailed("Unknown PNG predictor filter type \(filterType)")
+                    }
+                    let currStart = outLen
+                    let rowSrc = src.advanced(by: offset)
+                    let rowDst = dst.advanced(by: currStart)
+
+                    switch filterType {
+                    case 0: // None
+                        memcpy(rowDst, rowSrc, avail)
+                    case 1: // Sub
+                        let prefix = min(bpp, avail)
+                        for i in 0..<prefix { rowDst[i] = rowSrc[i] }
+                        for i in prefix..<avail { rowDst[i] = rowSrc[i] &+ rowDst[i &- bpp] }
+                    case 2: // Up
+                        if prevRowStart < 0 {
+                            memcpy(rowDst, rowSrc, avail)
+                        } else {
+                            let prev = dst.advanced(by: prevRowStart)
+                            for i in 0..<avail { rowDst[i] = rowSrc[i] &+ prev[i] }
+                        }
+                    case 3: // Average
+                        if prevRowStart < 0 {
+                            let prefix = min(bpp, avail)
+                            for i in 0..<prefix { rowDst[i] = rowSrc[i] }
+                            for i in prefix..<avail { rowDst[i] = rowSrc[i] &+ (rowDst[i &- bpp] >> 1) }
+                        } else {
+                            let prev = dst.advanced(by: prevRowStart)
+                            let prefix = min(bpp, avail)
+                            for i in 0..<prefix { rowDst[i] = rowSrc[i] &+ (prev[i] >> 1) }
+                            for i in prefix..<avail {
+                                let avg = (Int(rowDst[i &- bpp]) &+ Int(prev[i])) >> 1
+                                rowDst[i] = rowSrc[i] &+ UInt8(avg)
+                            }
+                        }
+                    default: // 4: Paeth
+                        if prevRowStart < 0 {
+                            let prefix = min(bpp, avail)
+                            for i in 0..<prefix { rowDst[i] = rowSrc[i] }
+                            for i in prefix..<avail { rowDst[i] = rowSrc[i] &+ rowDst[i &- bpp] }
+                        } else {
+                            let prev = dst.advanced(by: prevRowStart)
+                            let prefix = min(bpp, avail)
+                            for i in 0..<prefix { rowDst[i] = rowSrc[i] &+ prev[i] }
+                            for i in prefix..<avail {
+                                let a = Int(rowDst[i &- bpp])
+                                let b = Int(prev[i])
+                                let c = Int(prev[i &- bpp])
+                                let p = a &+ b &- c
+                                let pa = abs(p &- a), pb = abs(p &- b), pc = abs(p &- c)
+                                let pred = pa <= pb && pa <= pc ? a : (pb <= pc ? b : c)
+                                rowDst[i] = rowSrc[i] &+ UInt8(pred)
+                            }
+                        }
+                    }
+
+                    prevRowStart = currStart
+                    outLen &+= avail
+                    offset &+= avail
                 }
-                currRow[i] = raw &+ pred
             }
-            out.append(contentsOf: currRow[0..<avail])
-            swap(&prevRow, &currRow)
-            offset += avail
         }
-        return Data(out)
+        out.count = outLen
+        return out
     }
 }

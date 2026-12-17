@@ -119,12 +119,12 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
     }
 
     private func extractRawAnnotation(_ entry: PDFObject, store: PDFDocumentStore) -> RawAnnotation? {
-        let sourceID = entry.indirectRefValue.flatMap { $0.objNum > 0 ? "\($0.objNum) 0 R" : nil }
         guard let dict = fastResolve(entry, store: store)?.dictValue,
               let subtype = fastResolve(dict["Subtype"], store: store)?.nameValue else { return nil }
         let kind = Self.mapKind(subtype)
         let irtID = dict["IRT"]?.indirectRefValue.flatMap { $0.objNum > 0 ? "\($0.objNum) 0 R" : nil }
         if kind == nil && irtID == nil { return nil }
+        let sourceID = entry.indirectRefValue.flatMap { $0.objNum > 0 ? "\($0.objNum) 0 R" : nil }
 
         let bounds = fastResolve(dict["Rect"], store: store)?.cgRectValue ?? .zero
         let isMarkup = kind == .highlight || kind == .underline || kind == .strikeout
@@ -134,11 +134,11 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
 
         let contents = fastResolve(dict["Contents"], store: store)?.textString
         let author = fastResolve(dict["T"], store: store)?.textString
-        let date = fastResolve(dict["CreationDate"], store: store)?.textString.flatMap(PDFDate.parse)
-            ?? fastResolve(dict["M"], store: store)?.textString.flatMap(PDFDate.parse)
+        let date = fastResolve(dict["CreationDate"], store: store)?.stringData.flatMap(PDFDate.parse)
+            ?? fastResolve(dict["M"], store: store)?.stringData.flatMap(PDFDate.parse)
 
-        let comps = (fastResolve(dict["C"], store: store)?.arrayValue ?? []).compactMap { resolveNumber($0, store: store).map { CGFloat($0) } }
         let opacity = CGFloat(dict["CA"].flatMap { resolveNumber($0, store: store) } ?? 1.0)
+        let color = extractColor(from: fastResolve(dict["C"], store: store), opacity: opacity, kind: kind ?? .highlight, store: store)
         let stateModel = dict["StateModel"].flatMap { nameOrString(fastResolve($0, store: store)) }
         let state = dict["State"].flatMap { nameOrString(fastResolve($0, store: store)) }
 
@@ -146,9 +146,48 @@ struct SwiftPDFAnnotationParser: AnnotationParsing {
             sourceID: sourceID, inReplyToSourceID: irtID, kind: kind, bounds: bounds,
             quadPoints: quadPoints, inkStrokes: inkStrokes, strokeWidth: strokeWidth,
             contents: contents, author: author, date: date,
-            color: Self.mapColor(comps, opacity: opacity, kind: kind ?? .highlight),
+            color: color,
             stateModel: stateModel, state: state
         )
+    }
+
+    @inline(__always)
+    private func extractColor(from obj: PDFObject?, opacity: CGFloat, kind: Annotation.Kind, store: PDFDocumentStore) -> Annotation.Color {
+        let a = max(0, min(1, opacity))
+        guard let arr = obj?.arrayValue else { return kind == .strikeout ? .red : .yellow }
+        switch arr.count {
+        case 3:
+            if let r = resolveNumber(arr[0], store: store),
+               let g = resolveNumber(arr[1], store: store),
+               let b = resolveNumber(arr[2], store: store) {
+                return .init(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: a)
+            }
+        case 1:
+            if let g = resolveNumber(arr[0], store: store) {
+                let v = CGFloat(g)
+                return .init(red: v, green: v, blue: v, alpha: a)
+            }
+        case 4:
+            if let c = resolveNumber(arr[0], store: store),
+               let m = resolveNumber(arr[1], store: store),
+               let y = resolveNumber(arr[2], store: store),
+               let k = resolveNumber(arr[3], store: store) {
+                return .init(
+                    red: CGFloat(1 - min(1, c + k)),
+                    green: CGFloat(1 - min(1, m + k)),
+                    blue: CGFloat(1 - min(1, y + k)),
+                    alpha: a
+                )
+            }
+        default:
+            break
+        }
+        var comps: [CGFloat] = []
+        comps.reserveCapacity(arr.count)
+        for item in arr {
+            if let v = resolveNumber(item, store: store) { comps.append(CGFloat(v)) }
+        }
+        return Self.mapColor(comps, opacity: a, kind: kind)
     }
 
     @inline(__always)

@@ -172,9 +172,10 @@ final class PDFIncrementalWriter {
 
     func buildData() -> Data {
         let suffix = buildIncrementalSuffix()
-        guard !suffix.isEmpty else { return store.rawData }
-        var output = Data(capacity: store.rawData.count + suffix.count)
-        output.append(store.rawData)
+        let baseData = store.rawData
+        guard !suffix.isEmpty else { return baseData }
+        var output = Data(capacity: baseData.count + suffix.count)
+        output.append(baseData)
         output.append(suffix)
         return output
     }
@@ -235,11 +236,19 @@ final class PDFIncrementalWriter {
 
     private func appendClassicXRef(to output: inout Data, entries: [WrittenEntry]) {
         output.append(contentsOf: "xref\n".utf8)
+        var line: [UInt8] = Array(repeating: 0x20, count: 20)
+        line[17] = 0x6E // 'n'
+        line[18] = 0x20
+        line[19] = 0x0A
         for sub in groupIntoSubsections(entries) {
             guard let first = sub.first else { continue }
             output.append(contentsOf: "\(first.objNum) \(sub.count)\n".utf8)
             for e in sub {
-                output.append(contentsOf: String(format: "%010d %05d n \n", e.offset, e.genNum).utf8)
+                var off = max(0, e.offset)
+                for i in stride(from: 9, through: 0, by: -1) { line[i] = UInt8(0x30 &+ (off % 10)); off /= 10 }
+                var gen = max(0, e.genNum)
+                for i in stride(from: 15, through: 11, by: -1) { line[i] = UInt8(0x30 &+ (gen % 10)); gen /= 10 }
+                output.append(contentsOf: line)
             }
         }
         let size = max(store.trailer["Size"]?.intValue ?? 0, max(nextObjNum, (entries.map(\.objNum).max() ?? 0) + 1))

@@ -62,8 +62,9 @@ actor PDFDocumentStoreCache {
             insert(Entry(store: remapped, signature: sig, password: password), for: key)
             return
         }
-        var nextData = Data(capacity: baseStore.rawData.count + suffix.count)
-        nextData.append(baseStore.rawData)
+        let baseData = baseStore.rawData
+        var nextData = Data(capacity: baseData.count + suffix.count)
+        nextData.append(baseData)
         nextData.append(suffix)
         if let parsed = try? PDFDocumentStore(data: nextData, password: password) {
             insert(Entry(store: parsed, signature: sig, password: password), for: key)

@@ -63,6 +63,8 @@ struct MenuAnchorView: NSViewRepresentable {
 enum AnnotationStatusMenu {
     enum HorizontalAlignment { case leading, trailing }
 
+    private static var cachedTintedIcons: [String: NSImage] = [:]
+
     static func make(selection: Annotation.Status?, includeAll: Bool, target: AnnotationStatusMenuTarget) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -78,6 +80,14 @@ enum AnnotationStatusMenu {
         return menu
     }
 
+    static func updateSelection(_ selection: Annotation.Status?, in menu: NSMenu) {
+        let targetRaw = selection?.rawValue ?? "all"
+        for mi in menu.items where !mi.isSeparatorItem {
+            let desired: NSControl.StateValue = (mi.representedObject as? String) == targetRaw ? .on : .off
+            if mi.state != desired { mi.state = desired }
+        }
+    }
+
     static func present(
         selection: Annotation.Status?, includeAll: Bool, anchor: NSView?,
         alignment: HorizontalAlignment, target: AnnotationStatusMenuTarget,
@@ -86,6 +96,32 @@ enum AnnotationStatusMenu {
         guard let anchor else { return }
         target.onSelect = onSelect
         popUp(make(selection: selection, includeAll: includeAll, target: target), anchoredTo: anchor, alignment: alignment)
+    }
+
+    static func presentFromCurrentEvent(
+        selection: Annotation.Status?, includeAll: Bool,
+        alignment: HorizontalAlignment, target: AnnotationStatusMenuTarget,
+        onSelect: @escaping (Annotation.Status?) -> Void
+    ) {
+        let event = NSApp.currentEvent
+        guard let window = event?.window ?? NSApp.keyWindow ?? NSApp.mainWindow,
+              let contentView = window.contentView else { return }
+        target.onSelect = onSelect
+        let menu = make(selection: selection, includeAll: includeAll, target: target)
+        let locInWindow = event?.window === window
+            ? event!.locationInWindow
+            : NSPoint(x: contentView.bounds.midX, y: contentView.bounds.midY)
+        let local = contentView.convert(locInWindow, from: nil)
+        DispatchQueue.main.async { [weak contentView, weak window] in
+            guard let contentView, let window, window.isVisible else { return }
+            let menuW = menu.size.width
+            let y = contentView.isFlipped ? local.y + 12 : local.y - 12
+            let rawX = alignment == .leading ? local.x : local.x - menuW + 12
+            let x = min(max(8, rawX), max(8, contentView.bounds.width - menuW - 8))
+            if x.isFinite && y.isFinite {
+                menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: contentView)
+            }
+        }
     }
 
     static func popUp(_ menu: NSMenu, anchoredTo anchor: NSView, alignment: HorizontalAlignment) {
@@ -110,11 +146,14 @@ enum AnnotationStatusMenu {
     }
 
     static func tintedIcon(_ name: String, tint: NSColor) -> NSImage? {
+        let cacheKey = "\(name)|\(tint.description)"
+        if let cached = cachedTintedIcons[cacheKey] { return cached }
         guard let base = Bundle.module.image(forResource: name) else { return nil }
         let img = NSImage(size: NSSize(width: 13, height: 13), flipped: false) { rect in
             base.draw(in: rect); tint.set(); rect.fill(using: .sourceAtop); return true
         }
         img.isTemplate = false
+        cachedTintedIcons[cacheKey] = img
         return img
     }
 }

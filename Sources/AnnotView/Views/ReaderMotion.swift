@@ -78,6 +78,7 @@ enum ReaderMotion {
         let anim = CASpringAnimation(keyPath: keyPath)
         anim.mass = 1; anim.stiffness = CGFloat(omega * omega); anim.damping = CGFloat(2 * dampingRatio * omega)
         anim.initialVelocity = 0; anim.duration = anim.settlingDuration; anim.isRemovedOnCompletion = true
+        anim.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         return anim
     }
 
@@ -291,10 +292,14 @@ private struct PressSinkBody: View {
 
     var body: some View {
         let scale = (!reduceMotion && configuration.isPressed) ? ReaderMotion.pressScale(forWidth: fixedWidth ?? measuredWidth) : 1
-        configuration.label
+        let base = configuration.label
             .scaleEffect(scale)
             .animation(ReaderMotion.glide(ReaderMotion.quick, reduceMotion: reduceMotion), value: configuration.isPressed)
-            .onGeometryChange(for: CGFloat.self, of: \.size.width) { if fixedWidth == nil { measuredWidth = $0 } }
+        if fixedWidth != nil {
+            base
+        } else {
+            base.onGeometryChange(for: CGFloat.self, of: \.size.width) { measuredWidth = $0 }
+        }
     }
 }
 

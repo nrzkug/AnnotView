@@ -159,8 +159,8 @@ final class PageThumbnailCache {
     private var pageGenerations: [Int: UInt64] = [:]
 
     init() {
-        cache.countLimit = 48
-        cache.totalCostLimit = 12 * 1_024 * 1_024
+        cache.countLimit = 64
+        cache.totalCostLimit = 32 * 1_024 * 1_024
     }
 
     private func cacheKey(pageIndex: Int, scale: CGFloat) -> String {

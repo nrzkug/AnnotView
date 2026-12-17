@@ -85,7 +85,34 @@ struct Annotation: Identifiable, Hashable, Sendable {
     var color: Color
     var status: Status
 
-    var hasCommentText: Bool { contents?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
+    var hasCommentText: Bool {
+        guard let contents, !contents.isEmpty else { return false }
+        var isAllASCIIWhitespace = true
+        for byte in contents.utf8 {
+            if byte > 0x20 && byte < 0x7F { return true }
+            if byte >= 0x80 { isAllASCIIWhitespace = false; break }
+            if byte != 0x20 && (byte < 0x09 || byte > 0x0D) { return true }
+        }
+        if isAllASCIIWhitespace { return false }
+        return contents.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+    }
+
+    /// True when all fields drawn on the PDF canvas or thumbnail match `other`.
+    @inline(__always)
+    func visuallyMatches(_ other: Annotation) -> Bool {
+        kind == other.kind
+            && bounds == other.bounds
+            && color == other.color
+            && strokeWidth == other.strokeWidth
+            && quadPoints == other.quadPoints
+            && inkStrokes == other.inkStrokes
+    }
+
+    static func visuallyEqual(_ lhs: [Annotation], _ rhs: [Annotation]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for i in lhs.indices where !lhs[i].visuallyMatches(rhs[i]) { return false }
+        return true
+    }
 
     init(
         id: UUID = UUID(), sourceID: String? = nil, inReplyToSourceID: String? = nil, statusTargetSourceID: String? = nil,
@@ -137,11 +164,23 @@ struct AnnotationThread: Identifiable, Equatable {
 
 enum AnnotationThreading {
     static func group(_ annotations: [Annotation]) -> [AnnotationThread] {
-        let knownIDs = Set(annotations.compactMap(\.sourceID))
-        let repliesByParent = Dictionary(grouping: annotations.filter { $0.inReplyToSourceID != nil }) { $0.inReplyToSourceID! }
-        return annotations
-            .filter { $0.inReplyToSourceID.map { !knownIDs.contains($0) } ?? true }
-            .map { AnnotationThread(root: $0, replies: $0.sourceID.flatMap { repliesByParent[$0] } ?? []) }
+        guard !annotations.isEmpty else { return [] }
+        guard annotations.contains(where: { $0.inReplyToSourceID != nil }) else {
+            return annotations.map { AnnotationThread(root: $0, replies: []) }
+        }
+        var knownIDs = Set<String>(minimumCapacity: annotations.count)
+        var repliesByParent: [String: [Annotation]] = [:]
+        for a in annotations {
+            if let sid = a.sourceID { knownIDs.insert(sid) }
+            if let parent = a.inReplyToSourceID { repliesByParent[parent, default: []].append(a) }
+        }
+        var result: [AnnotationThread] = []
+        result.reserveCapacity(annotations.count)
+        for a in annotations {
+            if let parent = a.inReplyToSourceID, knownIDs.contains(parent) { continue }
+            result.append(AnnotationThread(root: a, replies: a.sourceID.flatMap { repliesByParent[$0] } ?? []))
+        }
+        return result
     }
 }
 
@@ -153,7 +192,9 @@ struct DocumentOutlineItem: Identifiable, Hashable, Sendable {
     var childItems: [DocumentOutlineItem]? { children.isEmpty ? nil : children }
 }
 
-enum AnnotationPresentationRequest: Sendable { case hover, documentClick, sidebarNavigation, explicitEdit }
+enum AnnotationPresentationRequest: Equatable, Sendable {
+    case hover, documentClick, sidebarNavigation, explicitEdit, newlyCreatedEdit(deleteOnCancel: Bool)
+}
 enum AnnotationPresentationContext: Equatable, Sendable { case none, transientPreview, pinnedPreview, editor }
 enum AnnotationPresentationAction: Equatable, Sendable { case ignore, dismiss, preview(pinned: Bool), editor }
 
@@ -163,7 +204,7 @@ enum AnnotationPresentationPolicy {
         case .hover: (context == .pinnedPreview || context == .editor || !a.hasCommentText) ? .ignore : .preview(pinned: false)
         case .documentClick: a.hasCommentText ? .preview(pinned: true) : .editor
         case .sidebarNavigation: a.hasCommentText ? .preview(pinned: true) : .dismiss
-        case .explicitEdit: .editor
+        case .explicitEdit, .newlyCreatedEdit: .editor
         }
     }
 }

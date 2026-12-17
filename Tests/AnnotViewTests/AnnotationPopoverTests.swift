@@ -36,6 +36,34 @@ struct AnnotationPopoverTests {
     }
 
     @Test
+    func savingNonEmptyCommentDismissesPopover() async throws {
+        var savedText: String?
+        let dismissed = try await runEditorAction(initialContents: "Existing comment", onSave: { text in
+            savedText = text
+            return true
+        }) { textView in
+            textView.string = "Updated comment"
+            textView.didChangeText()
+            if let event = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: textView.window?.windowNumber ?? 0,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            ) {
+                textView.keyDown(with: event)
+            }
+        }
+        #expect(savedText == "Updated comment")
+        #expect(dismissed)
+    }
+
+    @Test
     func savingEmptyCommentDismissesPopover() async throws {
         let dismissed = try await runEditorAction(initialContents: "Existing comment") { textView in
             textView.string = ""
@@ -178,6 +206,17 @@ struct AnnotationPopoverTests {
         #expect(coordinator.policyContext == .editor)
         try await Task.sleep(for: .milliseconds(120))
 
+        let editor = try #require(coordinator.activeWindow)
+        let content = try #require(editor.contentView)
+        let input = try #require(firstTextView(in: content))
+        input.string = "In progress"
+        input.didChangeText()
+        coordinator.handle(initial, on: page, request: .documentClick)
+        #expect(coordinator.activeWindow === editor)
+        #expect(coordinator.policyContext == .editor)
+        #expect(coordinator.hasPendingEdit)
+        #expect(input.string == "In progress")
+
         // Simulate external status & comment update (e.g. sidebar status change / undo)
         var updated = initial
         updated.status = .accepted
@@ -187,18 +226,16 @@ struct AnnotationPopoverTests {
         #expect(coordinator.presentedAnnotationID == annotationID)
 
         // Cancel editing -> should transition coordinator out of .editor to .pinnedPreview
-        let popoverWindow = NSApp.windows.first { $0 !== window && $0.isVisible }
-        if let contentView = popoverWindow?.contentView,
-           let textView = firstTextView(in: contentView) {
-            textView.cancelOperation(nil)
-            try await Task.sleep(for: .milliseconds(100))
-            #expect(coordinator.policyContext == .pinnedPreview)
-
-            // Invoking explicitEdit again on the same annotation must re-enter .editor
-            coordinator.handle(updated, on: page, request: .explicitEdit)
-            try await Task.sleep(for: .milliseconds(100))
-            #expect(coordinator.policyContext == .editor)
+        #expect(coordinator.handleEscape())
+        for _ in 0..<50 {
+            if coordinator.policyContext == .pinnedPreview { break }
+            try await Task.sleep(for: .milliseconds(20))
         }
+        #expect(coordinator.policyContext == .pinnedPreview)
+        #expect(!coordinator.hasPendingEdit)
+
+        coordinator.handle(updated, on: page, request: .explicitEdit)
+        #expect(coordinator.policyContext == .editor)
     }
 
     @Test
@@ -489,6 +526,108 @@ struct AnnotationPopoverTests {
         #expect(coordinator.policyContext == .none)
     }
 
+    @Test func noteDragDefersPreviewAndEscapeRestoresOriginalBounds() throws {
+        let view = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 800))
+        let document = makeSinglePagePDF()
+        view.document = document
+        let page = try #require(document.page(at: 0))
+        let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.makeKeyAndOrderFront(nil)
+        defer { view.resetAnnotationInteraction(); window.close() }
+        view.layoutDocumentView()
+        let note = Annotation(kind: .note, pageIndex: 0, bounds: CGRect(x: 200, y: 400, width: 20, height: 20), contents: "Review")
+        view.overlayAnnotations = [0: [note]]
+        var moves: [CGRect] = []
+        view.onMoveAnnotationRequest = { _, bounds in moves.append(bounds) }
+        let point = view.convert(view.convert(CGPoint(x: 210, y: 410), from: page), to: nil)
+        func event(_ type: NSEvent.EventType, dx: CGFloat = 0, clicks: Int = 1) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: CGPoint(x: point.x + dx, y: point.y),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: clicks, pressure: 1))
+        }
+        view.mouseDown(with: try event(.leftMouseDown))
+        #expect(view.annotationPopoverWindow == nil)
+        view.mouseDragged(with: try event(.leftMouseDragged, dx: 40))
+        #expect(view.overlayAnnotations[0]?.first?.bounds != note.bounds)
+        #expect(view.handleAnnotationEscape(in: window))
+        view.mouseDragged(with: try event(.leftMouseDragged, dx: 80))
+        view.mouseUp(with: try event(.leftMouseUp, dx: 80))
+        #expect(view.overlayAnnotations[0]?.first?.bounds == note.bounds)
+        #expect(moves.isEmpty)
+        #expect(view.annotationPopoverWindow == nil)
+
+        view.mouseDown(with: try event(.leftMouseDown))
+        view.mouseUp(with: try event(.leftMouseUp))
+        #expect(view.annotationPopoverWindow != nil)
+        #expect(!view.isEditingAnnotation)
+        view.mouseDown(with: try event(.leftMouseDown, clicks: 2))
+        view.mouseUp(with: try event(.leftMouseUp, clicks: 2))
+        #expect(view.isEditingAnnotation)
+        #expect(moves.isEmpty)
+    }
+
+    @Test(arguments: [Annotation.Kind.note, .caret])
+    func creationAndEscapeRespectPopoverBeforeTool(kind: Annotation.Kind) async throws {
+        let view = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 800))
+        let document = makeSinglePagePDF()
+        view.document = document
+        let page = try #require(document.page(at: 0))
+        let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.makeKeyAndOrderFront(nil)
+        defer { view.resetAnnotationInteraction(); window.close() }
+        let chrome = ReaderChromeState()
+        chrome.pdfView = view
+        let tool: AnnotationTool = kind == .note ? .note : .insertText
+        chrome.annotationTool = tool
+        view.annotationTool = tool
+        var selected: UUID?
+        var discarded: [UUID] = []
+        view.onSelectAnnotationRequest = { selected = $0 }
+        view.onDiscardCreatedAnnotation = { annotation in
+            discarded.append(annotation.id)
+            return true
+        }
+        let created = Annotation(kind: kind, pageIndex: 0, bounds: CGRect(x: 100, y: 400, width: 20, height: 20), contents: "")
+        view.createAndEdit { created }
+        for _ in 0..<50 {
+            if view.annotationPopoverWindow?.firstResponder is NSTextView { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(selected == created.id)
+        let editor = try #require(view.annotationPopoverWindow)
+        let input = try #require(editor.firstResponder as? NSTextView)
+        input.string = "discard"
+        input.didChangeText()
+        #expect(chrome.handleEscape(in: window, eventWindow: editor))
+        for _ in 0..<50 {
+            if view.annotationPopoverWindow == nil && discarded == [created.id] { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(view.annotationPopoverWindow == nil)
+        #expect(!view.hasPendingAnnotationEdit)
+        #expect(discarded == [created.id])
+        #expect(chrome.annotationTool == tool)
+
+        var existing = created
+        existing.contents = "Existing"
+        view.handleAnnotationPresentation(existing, on: page, request: .documentClick)
+        for _ in 0..<50 {
+            if view.annotationPopoverWindow != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(view.annotationPopoverWindow != nil)
+        #expect(chrome.handleEscape(in: window, eventWindow: window))
+        #expect(view.annotationPopoverWindow == nil)
+        #expect(chrome.annotationTool == tool)
+        #expect(chrome.handleEscape(in: window, eventWindow: window))
+        #expect(chrome.annotationTool == .selection)
+        #expect(!chrome.handleEscape(in: window, eventWindow: window))
+    }
+
     private func makeSinglePagePDF() -> PDFDocument {
         let data = NSMutableData()
         var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
@@ -562,6 +701,7 @@ struct AnnotationPopoverTests {
 
     private func runEditorAction(
         initialContents: String,
+        onSave: @escaping @MainActor (String) async -> Bool = { _ in true },
         action: @MainActor (NSTextView) -> Void
     ) async throws -> Bool {
         let annotation = Annotation(
@@ -596,7 +736,7 @@ struct AnnotationPopoverTests {
         let config = AnnotationPreviewConfiguration(
             annotation: annotation,
             startEditing: true,
-            onSave: { _ in true },
+            onSave: onSave,
             onUpdateStatus: { _ in true },
             onHeightChange: { _ in },
             onPin: {},
@@ -744,5 +884,69 @@ struct AnnotationPopoverTests {
         coordinator.reposition()
         coordinator.handle(second, on: page, request: .documentClick)
         #expect(coordinator.presentedAnnotationID == nil)
+    }
+
+    @Test
+    func clickingAnotherAnnotationSwitchesPreviewDirectlyAndReusedPopoverStaysVisible() async throws {
+        let pdfView = AnnotationPDFView(frame: NSRect(x: 0, y: 0, width: 600, height: 800))
+        let document = makeSinglePagePDF()
+        let page = try #require(document.page(at: 0))
+        pdfView.document = document
+
+        let first = Annotation(
+            kind: .note,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 500, width: 24, height: 24),
+            contents: "First note",
+            author: "Reviewer"
+        )
+        let second = Annotation(
+            kind: .note,
+            pageIndex: 0,
+            bounds: CGRect(x: 100, y: 300, width: 24, height: 24),
+            contents: "Second note",
+            author: "Reviewer"
+        )
+        pdfView.overlayAnnotations = [0: [first, second]]
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = pdfView
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        let coordinator = AnnotationPopoverCoordinator(hostView: pdfView)
+        defer { coordinator.reset() }
+
+        // Open preview on first annotation, then directly switch to second via documentClick.
+        coordinator.handle(first, on: page, request: .documentClick)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(coordinator.presentedAnnotationID == first.id)
+
+        coordinator.handle(second, on: page, request: .documentClick)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(coordinator.presentedAnnotationID == second.id)
+
+        // Dismiss with animated fade-out (sets window.alphaValue = 0) and reopen to verify
+        // the reused NSPopover window restores alphaValue = 1 and mouse events.
+        coordinator.dismiss()
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(coordinator.presentedAnnotationID == nil)
+
+        coordinator.handle(first, on: page, request: .documentClick)
+        for _ in 0..<50 {
+            if coordinator.presentedAnnotationID == first.id { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(coordinator.presentedAnnotationID == first.id)
+        let popWin = try #require(coordinator.activeWindow)
+        #expect(popWin.isVisible)
+        #expect(popWin.alphaValue > 0.99)
+        #expect(!popWin.ignoresMouseEvents)
     }
 }

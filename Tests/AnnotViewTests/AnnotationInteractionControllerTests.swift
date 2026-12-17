@@ -31,6 +31,27 @@ struct AnnotationInteractionControllerTests {
         }
     }
 
+    @Test func escapedHoverStaysClosedUntilPointerLeaves() async throws {
+        let controller = AnnotationInteractionController(
+            onHoveredAnnotationChanged: { _ in }, onTransientAnnotationChanged: { _ in }
+        )
+        let annotation = note()
+        let recorder = PresentationRecorder()
+        func hover() {
+            controller.updateHover(annotation: annotation, page: Self.page, presentationContext: .none,
+                                   presentedAnnotationID: nil, present: recorder.record)
+        }
+        hover()
+        controller.suppressHoverUntilExit()
+        hover()
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(recorder.calls == 0)
+        controller.clearHover()
+        hover()
+        try await waitUntil { recorder.calls == 1 }
+        #expect(recorder.calls == 1)
+    }
+
     @Test func hoverSchedulesPresentationAfterDelay() async throws {
         let controller = AnnotationInteractionController(
             onHoveredAnnotationChanged: { _ in },

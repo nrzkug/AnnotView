@@ -459,6 +459,12 @@ struct PerformanceBenchmarkTests {
         }
         let renderElapsed = Self.ms(renderStart.duration(to: clock.now))
 
+        let overlayStart = clock.now
+        for _ in 0..<100 {
+            AnnotationOverlayRenderer.draw(annotations, context: context, isTransparentOverlay: true)
+        }
+        let overlayElapsed = Self.ms(overlayStart.duration(to: clock.now))
+
         var probePoints: [CGPoint] = []
         probePoints.reserveCapacity(1_000)
         for i in 0..<1_000 {
@@ -493,13 +499,25 @@ struct PerformanceBenchmarkTests {
 
         print(
             String(
-                format: "[BENCH] 3_OverlayDraw(100a x 100f): total=%.2fms (%.3fms/frame) | 3_HitTest(linear)=%.2fms | 3_HitTest(spatial)=%.2fms",
+                format: "[BENCH] 3_OverlayDraw(100a x 100f): opaque=%.2fms (%.3fms/f) | canvasOverlay=%.2fms (%.3fms/f) | 3_HitTest(linear)=%.2fms | 3_HitTest(spatial)=%.2fms",
                 renderElapsed,
                 renderElapsed / 100.0,
+                overlayElapsed,
+                overlayElapsed / 100.0,
                 hitElapsed,
                 spatialElapsed
             )
         )
+
+        // Per-kind breakdown (100 frames each)
+        var kindParts: [String] = []
+        for (label, kind) in [("hi", Annotation.Kind.highlight), ("ul", .underline), ("so", .strikeout), ("note", .note), ("ink", .ink)] {
+            let subset = annotations.filter { $0.kind == kind }
+            let t0 = clock.now
+            for _ in 0..<100 { AnnotationOverlayRenderer.draw(subset, context: context) }
+            kindParts.append(String(format: "%@=%.3fms", label, Self.ms(t0.duration(to: clock.now)) / 100.0))
+        }
+        print("[BENCH] 3_OverlayBreakdown(per-frame): \(kindParts.joined(separator: " | "))")
     }
 
     // MARK: - 4. Thumbnail Batch Render (24 pages concurrently)
@@ -649,5 +667,189 @@ struct PerformanceBenchmarkTests {
                 deltaMB
             )
         )
+    }
+
+    // MARK: - 8. Sidebar Snapshot Cold & Incremental Rebuild (1,000 annotations with dates)
+
+    @Test
+    @MainActor
+    func benchSidebarSnapshotBuild1000() {
+        let baseDate = Date(timeIntervalSince1970: 1_768_473_000) // 2026-01-15
+        var annotations: [Annotation] = []
+        annotations.reserveCapacity(1_000)
+        for i in 0..<1_000 {
+            annotations.append(
+                Annotation(
+                    sourceID: "\(i + 10) 0 R",
+                    kind: i % 3 == 0 ? .highlight : (i % 3 == 1 ? .note : .underline),
+                    pageIndex: i / 5,
+                    bounds: CGRect(x: 72, y: 600, width: 100, height: 14),
+                    contents: "Review comment number \(i) with some text",
+                    markedText: i % 3 == 1 ? nil : "Quoted manuscript text \(i)",
+                    author: "Advisor",
+                    createdDate: baseDate.addingTimeInterval(Double((i % 7) * 86_400)),
+                    color: .yellow,
+                    status: i % 4 == 0 ? .completed : .none
+                )
+            )
+        }
+
+        let clock = ContinuousClock()
+        let coldStart = clock.now
+        let cache = SidebarSnapshotCache()
+        let first = cache.snapshot(annotations: annotations, annotationsRevision: 1, statusFilter: nil)
+        let coldMs = Self.ms(coldStart.duration(to: clock.now))
+        #expect(first.totalCount == 1_000)
+
+        // Incremental rebuild after 1 annotation status change (999 unchanged)
+        var modified = annotations
+        modified[0].status = .accepted
+        let incStart = clock.now
+        let second = cache.snapshot(annotations: modified, annotationsRevision: 2, statusFilter: nil)
+        let incMs = Self.ms(incStart.duration(to: clock.now))
+        #expect(second.totalCount == 1_000)
+
+        print(String(format: "[BENCH] 8_SidebarSnapshot(1000a): cold=%.2fms | incremental=%.2fms", coldMs, incMs))
+    }
+
+    // MARK: - 9. Marked Text Extraction (100 pages / 300 markup annotations)
+
+    @Test
+    func benchMarkedTextExtraction() async throws {
+        let fixture = try SyntheticPDFFixture.makeTempPDFURL(
+            name: "marked-text-100p",
+            pageCount: 100,
+            annotationsPerPage: 3
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+        var requests: [AnnotationMarkedTextExtractor.Request] = []
+        requests.reserveCapacity(300)
+        for p in 0..<100 {
+            for k in 0..<3 {
+                let y: CGFloat = k == 0 ? 718 : 700
+                let quad = [
+                    CGPoint(x: 72, y: y + 12), CGPoint(x: 260, y: y + 12),
+                    CGPoint(x: 72, y: y - 2), CGPoint(x: 260, y: y - 2),
+                ]
+                requests.append(.init(id: UUID(), sourceID: "\(p * 10 + k) 0 R", pageIndex: p, quadPoints: quad))
+            }
+        }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let results = await AnnotationMarkedTextExtractor.extractAsync(requests: requests, documentURL: fixture.fileURL)
+        let elapsed = Self.ms(start.duration(to: clock.now))
+        #expect(results.count == 300)
+        #expect(results.filter { $0.text?.isEmpty == false }.count >= 250)
+        print(String(format: "[BENCH] 9_MarkedTextExtract(100p/300a): total=%.2fms (%.2fms/req)", elapsed, elapsed / 300.0))
+    }
+
+    // MARK: - 10. Compressed Object Stream + XRef Stream PDF (PDF 1.5+ realistic)
+
+    @Test
+    func benchCompressedObjStmPDFParse() throws {
+        // Build a PDF 1.5 with XRef stream (PNG Up predictor) + 5 compressed ObjStms containing
+        // 500 non-annotation font/graphics objects and 100 real annotations across 50 pages.
+        var data = Data("%PDF-1.5\n%\u{E2}\u{E3}\u{CF}\u{D3}\n".utf8)
+        var rawOffsets: [Int: Int] = [:]
+        var compressedLoc: [Int: (stm: Int, idx: Int)] = [:]
+
+        func writeObj(_ num: Int, body: Data) {
+            rawOffsets[num] = data.count
+            data.append(contentsOf: "\(num) 0 obj\n".utf8)
+            data.append(body)
+            data.append(contentsOf: "\nendobj\n".utf8)
+        }
+
+        let catalogObj = 1, pagesObj = 2
+        var nextObj = 3
+        var pageNums: [Int] = []
+        var pageAnnots: [[Int]] = []
+        for _ in 0..<50 {
+            pageNums.append(nextObj); nextObj += 1
+            var annots: [Int] = []
+            for _ in 0..<2 { annots.append(nextObj); nextObj += 1 }
+            pageAnnots.append(annots)
+        }
+        // 500 filler objects (simulating fonts, ExtGStates, XObject descriptors inside ObjStms)
+        let fillerStart = nextObj
+        nextObj += 500
+
+        writeObj(catalogObj, body: Data("<< /Type /Catalog /Pages \(pagesObj) 0 R >>".utf8))
+        let kidsStr = pageNums.map { "\($0) 0 R" }.joined(separator: " ")
+        writeObj(pagesObj, body: Data("<< /Type /Pages /Count 50 /Kids [\(kidsStr)] /MediaBox [0 0 612 792] >>".utf8))
+
+        // Pack pages + annotations + fillers into compressed ObjStms (100 objects per ObjStm)
+        var objEntries: [(Int, String)] = []
+        for (pIdx, pObj) in pageNums.enumerated() {
+            let refs = pageAnnots[pIdx].map { "\($0) 0 R" }.joined(separator: " ")
+            objEntries.append((pObj, "<< /Type /Page /Parent \(pagesObj) 0 R /Annots [\(refs)] >>"))
+            for (aIdx, aObj) in pageAnnots[pIdx].enumerated() {
+                objEntries.append((aObj, "<< /Type /Annot /Subtype /Highlight /P \(pObj) 0 R /Rect [72 680 192 692] /QuadPoints [72 692 192 692 72 680 192 680] /C [1 0.82 0] /CA 0.35 /T (Reviewer) /Contents (Compressed \(pIdx)-\(aIdx)) /CreationDate (D:20260115103000Z) >>"))
+            }
+        }
+        for f in 0..<500 {
+            objEntries.append((fillerStart + f, "<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontBBox [-166 -225 1000 931] /ItalicAngle 0 /Ascent 718 /Descent -207 /CapHeight 718 /StemV 88 /Extra [1 2 3 4 5 6 7 8 9 10] >>"))
+        }
+
+        for chunkStart in stride(from: 0, to: objEntries.count, by: 100) {
+            let slice = Array(objEntries[chunkStart..<min(chunkStart + 100, objEntries.count)])
+            let stmObjNum = nextObj; nextObj += 1
+            var header = "", body = ""
+            for (idx, (num, text)) in slice.enumerated() {
+                header += "\(num) \(body.utf8.count) "
+                body += text + "\n"
+                compressedLoc[num] = (stmObjNum, idx)
+            }
+            let rawStream = Data((header + body).utf8)
+            let compressed = try PDFStreamFilter.flateEncode(rawStream)
+            var stm = Data("<< /Type /ObjStm /N \(slice.count) /First \(header.utf8.count) /Filter /FlateDecode /Length \(compressed.count) >>\nstream\n".utf8)
+            stm.append(compressed)
+            stm.append(contentsOf: "\nendstream".utf8)
+            writeObj(stmObjNum, body: stm)
+        }
+
+        // Write XRef stream with Flate + PNG Up predictor (Predictor 12)
+        let xrefObjNum = nextObj; nextObj += 1
+        let xrefOffset = data.count
+        rawOffsets[xrefObjNum] = xrefOffset
+        let totalSize = nextObj
+        var rawXRef = Data(capacity: totalSize * 8)
+        var prevRow = [UInt8](repeating: 0, count: 7)
+        for objNum in 0..<totalSize {
+            var row = [UInt8](repeating: 0, count: 7)
+            if let off = rawOffsets[objNum] {
+                row[0] = 1
+                row[1] = UInt8((off >> 24) & 0xFF); row[2] = UInt8((off >> 16) & 0xFF)
+                row[3] = UInt8((off >> 8) & 0xFF); row[4] = UInt8(off & 0xFF)
+            } else if let comp = compressedLoc[objNum] {
+                row[0] = 2
+                row[1] = UInt8((comp.stm >> 24) & 0xFF); row[2] = UInt8((comp.stm >> 16) & 0xFF)
+                row[3] = UInt8((comp.stm >> 8) & 0xFF); row[4] = UInt8(comp.stm & 0xFF)
+                row[5] = UInt8((comp.idx >> 8) & 0xFF); row[6] = UInt8(comp.idx & 0xFF)
+            }
+            rawXRef.append(2) // PNG Up filter
+            for i in 0..<7 { rawXRef.append(row[i] &- prevRow[i]) }
+            prevRow = row
+        }
+        let xrefEncoded = try PDFStreamFilter.flateEncode(rawXRef)
+        var xrefBody = Data("<< /Type /XRef /Size \(totalSize) /Root \(catalogObj) 0 R /W [1 4 2] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >> /Length \(xrefEncoded.count) >>\nstream\n".utf8)
+        xrefBody.append(xrefEncoded)
+        xrefBody.append(contentsOf: "\nendstream".utf8)
+        writeObj(xrefObjNum, body: xrefBody)
+        data.append(contentsOf: "startxref\n\(xrefOffset)\n%%EOF\n".utf8)
+
+        let parser = SwiftPDFAnnotationParser()
+        let clock = ContinuousClock()
+        var samples: [Double] = []
+        for _ in 0..<5 {
+            let t0 = clock.now
+            let store = try PDFDocumentStore(data: data)
+            let annots = parser.parseAnnotations(in: store)
+            #expect(annots.count == 100)
+            samples.append(Self.ms(t0.duration(to: clock.now)))
+        }
+        print(String(format: "[BENCH] 10_CompressedObjStmPDF(50p/100a+500filler): median=%.2fms", Self.median(samples)))
     }
 }
